@@ -74,7 +74,10 @@ echo "=== Model Selection Failure and Synchronization Checks ==="
 cp FlowModelState.qml "$TEST_XDG_ROOT/qml/"
 cp scripts/flowctl "$TEST_XDG_ROOT/qml/scripts/real-flowctl"
 export FLOW_TEST_REAL_FLOWCTL="$TEST_XDG_ROOT/qml/scripts/real-flowctl"
-"$FLOW_TEST_REAL_FLOWCTL" model gemini-3.5-transcribe >/dev/null
+"$FLOW_TEST_REAL_FLOWCTL" model gemini-transcribe-1 >/dev/null
+# Simulate an upgrade from a retired saved cloud choice.
+printf "%s\n" gemini-3.5-transcribe > "$XDG_CONFIG_HOME/omarchy-flow/selected_model.txt"
+chmod 600 "$XDG_CONFIG_HOME/omarchy-flow/selected_model.txt"
 mkdir -m 700 "$TEST_XDG_ROOT/qml/fixtures"
 for mode in fail malformed timeout slow-save write-fails bad-status slow-settings settings-write-fails; do
   cp tests/model_fixture.sh "$TEST_XDG_ROOT/qml/fixtures/$mode"

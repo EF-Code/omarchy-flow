@@ -14,7 +14,7 @@ BarWidget {
   readonly property bool isPaused: modelState.isPaused
   readonly property string selectedModel: modelState.ready ? modelState.selectedModel : ""
   readonly property bool modelBusy: modelState.saving
-  readonly property bool canRecord: modelState.ready && !modelBusy
+  readonly property bool canRecord: modelState.ready && !modelBusy && !modelState.selectionRetired
   readonly property string displayedModel: {
     var model = modelCatalog.find(modelState.displayedModel)
     return model ? model.shortName : (modelState.displayedModel || "Model unavailable")
@@ -185,7 +185,7 @@ BarWidget {
           Text {
             text: root.isRecording
               ? ((root.isPaused ? "Paused · " : "Recording · ") + root.displayedModel)
-              : (root.canRecord ? "Ready to dictate" : "Model unavailable")
+              : (root.canRecord ? "Ready to dictate" : (modelState.selectionRetired ? "Choose a new model" : "Model unavailable"))
             color: menuPopup.mutedForeground
             font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
             font.pixelSize: Commons.Style.font.caption
@@ -407,6 +407,7 @@ BarWidget {
       bar: root.bar
       flowctlPath: root.flowctlPath
       selectedModel: root.selectedModel
+      selectionRetired: modelState.selectionRetired
       recordingModel: modelState.ready ? modelState.recordingModel : ""
       modelOptions: modelCatalog.dropdownOptions
       selectedProvider: {

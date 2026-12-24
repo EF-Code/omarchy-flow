@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Discover installed, supported offline speech models from Voxtype, including non-Whisper engines.
-- Add Gemini Transcribe 1 and Gemini 3.5 Flash-Lite as explicit cloud choices.
+- Use Gemini Transcribe 1 as the sole cloud choice; retired selections require explicit replacement.
 - Refresh installed models from Settings and the model pickers; scroll long model lists.
 
 ### Fixed

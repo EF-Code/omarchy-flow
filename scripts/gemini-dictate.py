@@ -136,18 +136,18 @@ MAX_CATALOG_MODELS = 32
 MODEL_DISCOVERY_TIMEOUT = 2
 MODEL_DISCOVERY_OUTPUT_BYTES = 128 * 1024
 
-# Existing cloud choices retain their model ID and request semantics. The
-# newly offered models are opt-in; no error causes another model to be used.
+# Keep exactly one supported cloud route. Retired IDs remain readable only
+# to make a previous selection explicit until the user chooses a replacement.
+RETIRED_CLOUD_MODELS = frozenset({
+    "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-transcribe",
+})
+CLOUD_MODEL_ID = "gemini-transcribe-1"
 SUPPORTED_MODELS = [
     {"id": LOCAL_MODEL_ID, "name": "Local Whisper (base.en)", "title": "Local Whisper", "shortName": "Whisper base.en", "desc": "base.en · Offline", "provider": "local"},
-    {"id": "gemini-transcribe-1", "name": "Gemini Transcribe 1", "title": "Gemini Transcribe 1", "shortName": "Transcribe 1", "desc": "Cloud · Verbatim transcription", "provider": "gemini", "route": "transcribe"},
-    {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash-Lite", "title": "Gemini 3.5 Flash-Lite", "shortName": "3.5 Flash-Lite", "desc": "Cloud · Lightweight dictation", "provider": "gemini", "route": "content", "thinking_level": "low"},
-    {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "title": "Gemini 3.8 Flash", "shortName": "3.8 Flash", "desc": "Cloud · Speech understanding", "provider": "gemini", "route": "content", "thinking_level": "low"},
-    {"id": "gemini-3.5-transcribe", "name": "Gemini 3.5 Transcribe (legacy)", "title": "Gemini 3.5 Transcribe", "shortName": "3.5 Transcribe", "desc": "Cloud · Legacy smart dictation", "provider": "gemini", "route": "legacy-transcribe"},
+    {"id": "gemini-transcribe-1", "name": "Gemini Transcribe 1", "title": "Gemini Transcribe 1", "shortName": "Transcribe 1", "desc": "Cloud · Verbatim transcription", "provider": "gemini"},
 ]
 DEFAULT_MODEL_ID = LOCAL_MODEL_ID
 SUPPORTED_MODEL_IDS = frozenset(model["id"] for model in SUPPORTED_MODELS)
-MODELS_BY_ID = {model["id"]: model for model in SUPPORTED_MODELS}
 
 
 def _local_model_id(engine, name):
@@ -181,6 +181,12 @@ def _local_model_parts(model_id):
 def _valid_model_id(model_id):
     return isinstance(model_id, str) and (
         model_id in SUPPORTED_MODEL_IDS or _local_model_parts(model_id) is not None
+    )
+
+
+def _stored_model_id(model_id):
+    return _valid_model_id(model_id) or (
+        isinstance(model_id, str) and model_id in RETIRED_CLOUD_MODELS
     )
 
 
@@ -1435,6 +1441,9 @@ def diagnostics():
             "detail": f"{name} installed" if model_ready else f"Install {name} with Voxtype",
             "required": True,
         })
+    elif selected_model in RETIRED_CLOUD_MODELS:
+        checks.append({"id": "model-selection", "label": "Model selection", "ok": False,
+                       "detail": "Previous cloud model retired; choose a new model", "required": True})
     else:
         try:
             sdk_ready = importlib.util.find_spec("google.genai") is not None
@@ -1615,7 +1624,7 @@ def _read_selected_model(path):
     if raw is None:
         return None
     model_id = raw.strip()
-    if _valid_model_id(model_id):
+    if _stored_model_id(model_id):
         return model_id
     if model_id:
         log("Ignoring unsupported model selection")
@@ -2080,12 +2089,14 @@ def get_current_state():
     if rec:
         paused = _load_runtime_state().get("paused") is True
     recording_model = _load_runtime_state().get("model") if rec or _completed_recording_available() else ""
-    if not _valid_model_id(recording_model):
+    if not _stored_model_id(recording_model):
         recording_model = ""
+    selected = get_selected_model()
     return {
         "recording": rec,
         "paused": paused,
-        "model": get_selected_model(),
+        "model": selected,
+        "selection_retired": selected in RETIRED_CLOUD_MODELS,
         "recording_model": recording_model,
     }
 
@@ -2155,8 +2166,8 @@ def update_runtime_state(status, paused=False, pid=None, start_ticks=None, audio
             existing_model = _load_runtime_state().get("model")
         except Exception:
             existing_model = None
-        model = existing_model if _valid_model_id(existing_model) else get_selected_model()
-    if not _valid_model_id(model):
+        model = existing_model if _stored_model_id(existing_model) else get_selected_model()
+    if not _stored_model_id(model):
         raise ValueError("unsupported runtime model")
     state_data = {
         "status": status,
@@ -2211,6 +2222,9 @@ def _start_recording(expected_model=None):
         return False
 
     model_choice = get_selected_model()
+    if model_choice in RETIRED_CLOUD_MODELS:
+        pill_ipc("setStatus", "Choose a new model")
+        return False
     if expected_model is not None and (
         not _valid_model_id(expected_model) or expected_model != model_choice
     ):
@@ -2644,8 +2658,7 @@ def _cloud_transcription_operation(
     audio_bytes, model_choice, api_key, on_upload=None, on_cleanup_needed=None
 ):
     """Perform all SDK work inside the caller's cancellable process boundary."""
-    model = MODELS_BY_ID.get(model_choice)
-    if model is None or model["provider"] != "gemini":
+    if model_choice != CLOUD_MODEL_ID:
         raise ValueError("unsupported cloud model selection")
     from google import genai
     from google.genai import types
@@ -2656,34 +2669,18 @@ def _cloud_transcription_operation(
             retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
-    if model["route"] in {"transcribe", "legacy-transcribe"}:
-        # Recordings are capped well below the Interactions API inline limit.
-        # One request avoids File API upload, processing, and delete round trips
-        # for ephemeral dictation audio.
-        interaction = client.interactions.create(
-            model=model_choice,
-            input=[{
-                "type": "audio",
-                "data": base64.b64encode(audio_bytes).decode("ascii"),
-                "mime_type": "audio/wav",
-            }],
-            generation_config={"transcription_config": {"mode": "smart"}}
-            if model["route"] == "legacy-transcribe" else {"transcription_config": {"mode": {"type": "verbatim"}}},
-            store=False,
-        )
-        return _bounded_transcript(getattr(interaction, "output_text", ""))
-    response = client.models.generate_content(
+    # Recordings remain inline; no File API upload or automatic cloud fallback.
+    interaction = client.interactions.create(
         model=model_choice,
-        contents=[
-            types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav"),
-            "Transcribe this speech accurately. Clean up disfluencies, remove filler words like ums/ahs, format punctuation and capitalization properly. Return ONLY the transcribed text without quotes or explanations.",
-        ],
-        config=types.GenerateContentConfig(
-            thinking_config=types.ThinkingConfig(thinking_level=model["thinking_level"]),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        ),
+        input=[{
+            "type": "audio",
+            "data": base64.b64encode(audio_bytes).decode("ascii"),
+            "mime_type": "audio/wav",
+        }],
+        generation_config={"transcription_config": {"mode": {"type": "verbatim"}}},
+        store=False,
     )
-    return _bounded_transcript(response.text)
+    return _bounded_transcript(getattr(interaction, "output_text", ""))
 
 
 def _cloud_transcription_worker(connection, audio_bytes, model_choice, api_key):
@@ -2748,6 +2745,8 @@ def _run_cloud_cleanup(context, name, api_key, deadline):
 
 
 def _transcribe_cloud(target_audio, model_choice):
+    if model_choice != CLOUD_MODEL_ID:
+        raise ValueError("unsupported cloud model selection")
     overall_deadline = time.monotonic() + TRANSCRIBE_DEADLINE_SECONDS
     api_key = get_gemini_api_key(deadline=overall_deadline)
     if not api_key:
@@ -2842,7 +2841,7 @@ def _transcribe_cloud(target_audio, model_choice):
 def _transcribe_audio(target_audio, model_choice):
     if _local_model_parts(model_choice):
         return _transcribe_local(target_audio, model_choice)
-    if model_choice in MODELS_BY_ID and MODELS_BY_ID[model_choice]["provider"] == "gemini":
+    if model_choice == CLOUD_MODEL_ID:
         return _transcribe_cloud(target_audio, model_choice)
     raise ValueError("unsupported model selection")
 
@@ -2930,6 +2929,9 @@ def _stop_recording(auto_submit=False, pids=None):
     log(f"Recording finalized; transcribing with model {model_choice}")
     pill_ipc("setTranscribing", "Transcribing...")
     try:
+        if isinstance(model_choice, str) and model_choice in RETIRED_CLOUD_MODELS:
+            pill_ipc("setStatus", "Recording model retired")
+            return False
         if not _valid_model_id(model_choice):
             pill_ipc("setStatus", "Recording model unavailable")
             return False

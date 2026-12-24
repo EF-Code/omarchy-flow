@@ -35,7 +35,7 @@ If you discover a security vulnerability within Omarchy Flow, please do not open
   compiled, allowed offline ASR models. Audio is transcribed through an ephemeral
   private Voxtype config, without loading the user's normal remote/CLI engine or
   post-processing settings. Missing models fail closed; no automatic download or
-  cloud fallback is attempted.
+  cloud fallback is attempted. Retired cloud selections cannot start or route a recording; select a supported replacement explicitly.
 - The selected transcription model is pinned in private runtime state when a
   recording starts. Changing settings during an active recording affects the
   next recording and cannot silently redirect already captured local-mode

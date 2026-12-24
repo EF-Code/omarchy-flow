@@ -517,7 +517,7 @@ Item {
                                     if (root.stateMode === "transcribing") return "Transcribing..."
                                     var modelId = root.displayedModel
                                     var selected = modelCatalog.find(modelId)
-                                    return selected ? selected.shortName : (modelId ? "Model details unavailable" : "Model unavailable")
+                                    return selected ? selected.shortName : (modelState.selectionRetired ? "Choose a new model" : modelId ? "Model details unavailable" : "Model unavailable")
                                 }
                                 font.pixelSize: 11
                                 font.weight: Font.DemiBold

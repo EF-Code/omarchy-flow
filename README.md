@@ -46,19 +46,17 @@ shortcuts.
 | `whisper-base.en` | Voxtype | Default offline English transcription |
 | Installed local models | Voxtype | Offline engines and models detected from Voxtype |
 | `gemini-transcribe-1` | Google Gemini API | Dedicated verbatim speech transcription |
-| `gemini-3.5-flash-lite` | Google Gemini API | Low-latency general audio understanding |
-| `gemini-3.8-flash` | Google Gemini API | General audio understanding |
-| `gemini-3.5-transcribe` | Google Gemini API | Legacy dedicated transcription selection |
 
-Flow's menus, settings, and pill use the same backend catalog. Existing
-selections retain their exact model ID, and new installations default to local
-Whisper. Model changes during a recording apply to the next recording. A
+Flow's menus, settings, and pill use the same backend catalog. Existing local selections retain their exact model ID, and new installations
+default to local Whisper. Gemini Transcribe 1 is the only cloud choice. If an
+older cloud model was selected, it stays marked as retired until you explicitly
+select Gemini Transcribe 1 or an installed local model. No recording or cloud
+request is started in the meantime. Model changes during a recording apply to the next recording. A
 missing selected model is explicit and prevents recording; Flow never
 silently substitutes a different model or provider.
 
 Cloud selections send microphone audio to Google only when explicitly chosen.
-Dedicated Transcribe 1 requests verbatim transcription, while the legacy
-transcription selection retains its prior behavior. Availability, quotas, and
+Gemini Transcribe 1 requests verbatim transcription. Availability, quotas, and
 billing depend on the API project and model; see Google's
 [pricing](https://ai.google.dev/gemini-api/docs/pricing) and
 [model catalog](https://aistudio.google.com/docs/models). Flow does not enforce
