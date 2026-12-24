@@ -15,7 +15,10 @@ BarWidget {
   readonly property string selectedModel: modelState.ready ? modelState.selectedModel : ""
   readonly property bool modelBusy: modelState.saving
   readonly property bool canRecord: modelState.ready && !modelBusy
-  readonly property string displayedModel: modelState.displayedModel || "Model unavailable"
+  readonly property string displayedModel: {
+    var model = modelCatalog.find(modelState.displayedModel)
+    return model ? model.shortName : (modelState.displayedModel || "Model unavailable")
+  }
   property bool menuOpen: false
   property bool settingsOpen: false
 
@@ -56,6 +59,7 @@ BarWidget {
   }
 
   function openSettings() {
+    modelCatalog.refresh()
     root.menuOpen = false
     root.settingsOpen = true
     settingsView.settingsPage = "overview"
@@ -82,7 +86,7 @@ BarWidget {
   onMenuOpenChanged: {
     // Refresh on opening so a selection made from the pill is visible in the
     // menu immediately, even if it landed between periodic status polls.
-    if (menuOpen) root.refreshStatus()
+    if (menuOpen) { root.refreshStatus(); modelCatalog.refresh() }
   }
 
   function toggleRecording(): bool {
@@ -201,90 +205,99 @@ BarWidget {
         textFormat: Text.PlainText
       }
 
-      Column {
-        id: modelColumn
+      Flickable {
+        id: modelScroller
         width: parent.width
-        height: root.modelOptions.length * Commons.Style.space(44) + Math.max(0, root.modelOptions.length - 1) * Commons.Style.space(4)
-        spacing: Commons.Style.space(4)
+        height: Math.min(modelColumn.height, Commons.Style.space(284))
+        contentHeight: modelColumn.height
+        contentWidth: width
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        Column {
+          id: modelColumn
+          width: modelScroller.width
+          height: root.modelOptions.length * Commons.Style.space(44) + Math.max(0, root.modelOptions.length - 1) * Commons.Style.space(4)
+          spacing: Commons.Style.space(4)
 
-        Repeater {
-          model: root.modelOptions
+          Repeater {
+            model: root.modelOptions
 
-          BorderSurface {
-            id: modelRow
-            required property var modelData
-            required property int index
+            BorderSurface {
+              id: modelRow
+              required property var modelData
+              required property int index
 
-            width: modelColumn.width
-            height: Commons.Style.space(44)
-            readonly property bool selected: root.selectedModel === modelData.id
-            readonly property bool hovered: modelMouse.containsMouse
-            opacity: actionProcess.running || root.modelBusy ? 0.55 : 1.0
-            color: selected
-              ? Commons.Style.selectedFillFor(menuPopup.foreground, Commons.Color.accent)
-              : hovered ? Commons.Style.hoverFillFor(menuPopup.foreground, Commons.Color.accent) : "transparent"
-            borderSpec: selected
-              ? Commons.Border.controlSpec("selected", menuPopup.foreground, Commons.Color.accent)
-              : hovered ? Commons.Border.controlSpec("hover-cursor", menuPopup.foreground, Commons.Color.accent) : Commons.Border.none()
+              width: modelColumn.width
+              height: Commons.Style.space(44)
+              readonly property bool selected: root.selectedModel === modelData.id
+              readonly property bool hovered: modelMouse.containsMouse
+              opacity: actionProcess.running || root.modelBusy ? 0.55 : 1.0
+              color: selected
+                ? Commons.Style.selectedFillFor(menuPopup.foreground, Commons.Color.accent)
+                : hovered ? Commons.Style.hoverFillFor(menuPopup.foreground, Commons.Color.accent) : "transparent"
+              borderSpec: selected
+                ? Commons.Border.controlSpec("selected", menuPopup.foreground, Commons.Color.accent)
+                : hovered ? Commons.Border.controlSpec("hover-cursor", menuPopup.foreground, Commons.Color.accent) : Commons.Border.none()
 
-            Row {
-              anchors.fill: parent
-              anchors.leftMargin: Commons.Style.space(10)
-              anchors.rightMargin: Commons.Style.space(10)
-              spacing: Commons.Style.space(8)
+              Row {
+                anchors.fill: parent
+                anchors.leftMargin: Commons.Style.space(10)
+                anchors.rightMargin: Commons.Style.space(10)
+                spacing: Commons.Style.space(8)
 
-              Column {
-                width: parent.width - checkSlot.width - parent.spacing
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Commons.Style.space(1)
+                Column {
+                  width: parent.width - checkSlot.width - parent.spacing
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Commons.Style.space(1)
 
-                Text {
-                  width: parent.width
-                  text: modelData.title
-                  color: menuPopup.foreground
-                  font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.body
-                  font.bold: modelRow.selected
-                  elide: Text.ElideRight
-                  textFormat: Text.PlainText
+                  Text {
+                    width: parent.width
+                    text: modelData.title
+                    color: menuPopup.foreground
+                    font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.body
+                    font.bold: modelRow.selected
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                  }
+
+                  Text {
+                    width: parent.width
+                    text: modelData.desc
+                    color: menuPopup.mutedForeground
+                    font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.caption
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                  }
                 }
 
-                Text {
-                  width: parent.width
-                  text: modelData.desc
-                  color: menuPopup.mutedForeground
-                  font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  elide: Text.ElideRight
-                  textFormat: Text.PlainText
+                Item {
+                  id: checkSlot
+                  width: Commons.Style.space(16)
+                  height: parent.height
+
+                  Text {
+                    anchors.centerIn: parent
+                    visible: modelRow.selected
+                    text: "✓"
+                    color: Commons.Color.accent
+                    font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                    font.pixelSize: Commons.Style.font.body
+                    font.bold: true
+                    textFormat: Text.PlainText
+                  }
                 }
               }
 
-              Item {
-                id: checkSlot
-                width: Commons.Style.space(16)
-                height: parent.height
-
-                Text {
-                  anchors.centerIn: parent
-                  visible: modelRow.selected
-                  text: "✓"
-                  color: Commons.Color.accent
-                  font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.body
-                  font.bold: true
-                  textFormat: Text.PlainText
-                }
+              MouseArea {
+                id: modelMouse
+                anchors.fill: parent
+                enabled: !actionProcess.running && !root.modelBusy
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.selectModel(modelData.id)
               }
-            }
-
-            MouseArea {
-              id: modelMouse
-              anchors.fill: parent
-              enabled: !actionProcess.running && !root.modelBusy
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.selectModel(modelData.id)
             }
           }
         }
@@ -396,6 +409,11 @@ BarWidget {
       selectedModel: root.selectedModel
       recordingModel: modelState.ready ? modelState.recordingModel : ""
       modelOptions: modelCatalog.dropdownOptions
+      selectedProvider: {
+        var model = modelCatalog.find(root.selectedModel)
+        return model ? model.provider : ""
+      }
+      onRefreshModelsRequested: modelCatalog.refresh()
       onCloseRequested: root.returnToMenu()
       onModelRequested: function(modelId) { root.selectModel(modelId, false) }
     }

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import time
 import unittest
 import warnings
@@ -111,6 +112,14 @@ class TestFlowBackend(unittest.TestCase):
         backend.LEGACY_PID_FILE = str(self.legacy_runtime / "gemini_dictation.pid")
         backend.LEGACY_STATE_FILE = str(self.legacy_runtime / "gemini_dictation.state")
 
+        # Other recording/state tests do not require a real ASR model.
+        self.real_discovery = backend._discover_local_models
+        self.default_inventory = {
+            backend.LOCAL_MODEL_ID: {"engine": "whisper", "model": "base.en", "architecture": None}
+        }
+        self.discovery_patcher = patch.object(backend, "_discover_local_models", return_value=self.default_inventory)
+        self.discovery = self.discovery_patcher.start()
+        self.addCleanup(self.discovery_patcher.stop)
         self.child_env = os.environ.copy()
         self.child_env.update(
             {
@@ -127,16 +136,12 @@ class TestFlowBackend(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_supported_models_list(self):
-        model_ids = [model["id"] for model in backend.SUPPORTED_MODELS]
-        self.assertEqual(len(model_ids), 3)
         self.assertEqual(
-            model_ids,
-            [
-                "whisper-base.en",
-                "gemini-3.5-transcribe",
-                "gemini-3.8-flash",
-            ],
+            [model["id"] for model in backend.SUPPORTED_MODELS],
+            ["whisper-base.en", "gemini-transcribe-1", "gemini-3.5-flash-lite",
+             "gemini-3.8-flash", "gemini-3.5-transcribe"],
         )
+        self.assertEqual(backend.DEFAULT_MODEL_ID, "whisper-base.en")
 
     def test_virtualenv_package_discovery_preserves_priority_order(self):
         original_path = list(sys.path)
@@ -260,32 +265,19 @@ class TestFlowBackend(unittest.TestCase):
         self.assertFalse(report["ok"])
 
     def test_local_diagnostics_require_downloaded_voxtype_model(self):
-        model_list = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="Installed Whisper Models\n\n  tiny.en (75 MB)\n"
-        )
-        with patch.object(backend.shutil, "which", return_value="/usr/bin/tool"), patch.object(
-            backend, "_run_captured", return_value=model_list
-        ), patch.object(
+        self.discovery.return_value = {}
+        with patch.object(backend, "_trusted_executable", return_value="/usr/bin/tool"), patch.object(
             backend, "list_audio_sources", return_value=[{"id": "default", "name": "System default"}]
         ):
             report = backend.diagnostics()
-
-        model_check = next(check for check in report["checks"] if check["id"] == "voxtype-model")
-        self.assertFalse(model_check["ok"])
-        self.assertIn("base.en", model_check["detail"])
-        self.assertFalse(report["ok"])
-
-        model_list.stdout += "  base.en (141 MB) - Good balance\n"
-        with patch.object(backend.shutil, "which", return_value="/usr/bin/tool"), patch.object(
-            backend, "_run_captured", return_value=model_list
-        ), patch.object(
-            backend, "list_audio_sources", return_value=[{"id": "default", "name": "System default"}]
-        ):
+            model_check = next(check for check in report["checks"] if check["id"] == "voxtype-model")
+            self.assertFalse(model_check["ok"])
+            self.assertIn("base.en", model_check["detail"])
+            self.assertFalse(report["ok"])
+            self.discovery.return_value = self.default_inventory
             report = backend.diagnostics()
-
-        model_check = next(check for check in report["checks"] if check["id"] == "voxtype-model")
-        self.assertTrue(model_check["ok"])
-        self.assertTrue(report["ok"])
+            self.assertTrue(next(c for c in report["checks"] if c["id"] == "voxtype-model")["ok"])
+            self.assertTrue(report["ok"])
 
     def test_toggle_uses_saved_completion_action(self):
         self.assertTrue(backend.set_setting("toggle_action", "submit"))
@@ -555,21 +547,136 @@ class TestFlowBackend(unittest.TestCase):
         self.assertEqual(backend._extract_voxtype_text(output), "Hello, world.")
 
     def test_local_transcription_checks_exit_code(self):
-        success = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="Transcription completed in 0.1s\nHello"
-        )
-        with patch.object(backend, "_run_captured", return_value=success) as run:
+        recorded = []
+        def capture(command, **kwargs):
+            config_path = Path(command[2])
+            configuration = tomllib.loads(config_path.read_text())
+            self.assertEqual(file_mode(config_path), 0o600)
+            self.assertEqual(file_mode(config_path.parent), 0o700)
+            self.assertEqual(configuration["engine"], "whisper")
+            self.assertEqual(configuration["whisper"]["model"], "base.en")
+            self.assertEqual(configuration["whisper"]["mode"], "local")
+            self.assertEqual(command[3:], ["--engine", "whisper", "transcribe", "recording.wav"])
+            self.assertLessEqual(kwargs["timeout"], backend.TRANSCRIBE_DEADLINE_SECONDS)
+            recorded.append(config_path)
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="Transcription completed in 0.1s\nHello")
+        with patch.object(backend, "_run_captured", side_effect=capture):
             self.assertEqual(backend._transcribe_local("recording.wav"), "Hello")
-        self.assertEqual(
-            run.call_args.args[0],
-            ["voxtype", "--model", "base.en", "transcribe", "recording.wav"],
-        )
-        self.assertEqual(run.call_args.kwargs["timeout"], 120)
-
+        self.assertFalse(recorded[0].exists())
         failure = subprocess.CompletedProcess(args=[], returncode=1, stdout="")
         with patch.object(backend, "_run_captured", return_value=failure):
             with self.assertRaises(RuntimeError):
                 backend._transcribe_local("recording.wav")
+
+    def test_voxtype_inventory_preserves_exact_local_identity(self):
+        engines = [
+            {"name": "whisper", "compiled": True, "location": "local"},
+            {"name": "moonshine", "compiled": True, "location": "local"},
+            {"name": "gguf", "compiled": True, "location": "local"},
+            {"name": "parakeet", "compiled": False, "location": "local"},
+            {"name": "cohere", "compiled": True, "location": "cloud"},
+            {"name": "soniox", "compiled": True, "location": "cloud"},
+        ]
+        inventory = {"engines": {
+            "whisper": {"models": [{"name": "base.en", "installed": True},
+                                   {"name": "large-v3", "installed": False},
+                                   {"name": "tiny", "installed": True, "corrupt": True},
+                                   {"name": "../path", "installed": True}]},
+            "moonshine": {"models": [{"name": "base", "installed": True}]},
+            "gguf": {"models": [{"name": "Qwen3-ASR-0.6B-Q8_0.gguf", "installed": True,
+                                  "architecture": "qwen3_asr"},
+                                {"name": "new.gguf", "installed": True, "architecture": "unknown"}]},
+            "parakeet": {"models": [{"name": "model", "installed": True}]},
+            "cohere": {"models": [{"name": "model", "installed": True}]},
+            "soniox": {"models": [{"name": "model", "installed": True}]},
+        }}
+        result = backend._parse_voxtype_inventory(engines, inventory)
+        self.assertEqual(set(result), {
+            backend.LOCAL_MODEL_ID, backend._local_model_id("moonshine", "base"),
+            backend._local_model_id("gguf", "Qwen3-ASR-0.6B-Q8_0.gguf"),
+        })
+        for model_id, row in result.items():
+            self.assertEqual(backend._local_model_parts(model_id), (row["engine"], row["model"]))
+        self.assertIsNone(backend._local_model_id("whisper", "../path"))
+        self.assertIsNone(backend._local_model_id("remote", "base"))
+        self.assertNotEqual(backend._local_model_id("gguf", "A.gguf"), backend._local_model_id("gguf", "a.gguf"))
+        self.assertEqual(backend._parse_voxtype_inventory(None, inventory), {})
+
+    def test_discovery_uses_private_read_only_config(self):
+        configs = []
+        def capture(command, **kwargs):
+            config = Path(command[2])
+            configs.append(config)
+            parsed = tomllib.loads(config.read_text())
+            self.assertEqual(parsed["whisper"]["mode"], "local")
+            self.assertNotIn("output", parsed)
+            self.assertEqual(file_mode(config), 0o600)
+            self.assertLessEqual(kwargs["max_output_bytes"], backend.MODEL_DISCOVERY_OUTPUT_BYTES)
+            if command[-2:] == ["engines", "--json"]:
+                data = [{"name": "whisper", "compiled": True}]
+            elif command[-2:] == ["models", "--json"]:
+                data = {"engines": {"whisper": {"models": [{"name": "base.en", "installed": True}]}}}
+            else:
+                self.fail("Unexpected discovery command")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data))
+        with patch.object(backend, "_run_captured", side_effect=capture):
+            self.assertEqual(self.real_discovery(), self.default_inventory)
+        self.assertEqual(len(configs), 2)
+        self.assertTrue(all(not f.exists() for f in configs))
+
+    def test_dynamic_model_selection_and_missing_model_fail_closed(self):
+        model_id = backend._local_model_id("moonshine", "tiny")
+        self.assertFalse(backend.set_selected_model(model_id))
+        self.discovery.return_value = {
+            **self.default_inventory, model_id: {"engine": "moonshine", "model": "tiny", "architecture": None}
+        }
+        self.assertTrue(backend.set_selected_model(model_id))
+        self.assertEqual(backend.get_selected_model(), model_id)
+        self.discovery.return_value = {}
+        self.assertEqual(backend.get_selected_model(), model_id)
+        missing = next(m for m in backend.model_catalog() if m["id"] == model_id)
+        self.assertIn("Not detected", missing["desc"])
+        with patch.object(backend, "_create_exclusive_capture_target") as capture, patch.object(backend, "pill_ipc"):
+            self.assertFalse(backend.start_recording(expected_model=model_id))
+        capture.assert_not_called()
+        with patch.object(backend, "_transcribe_cloud") as cloud:
+            with self.assertRaises(backend.LocalModelUnavailableError):
+                backend._transcribe_audio("audio.wav", model_id)
+        cloud.assert_not_called()
+
+    def test_catalog_bounded_and_selected_model_retained(self):
+        inv = dict(self.default_inventory)
+        for n in range(70):
+            name = f"model-{n:02d}"
+            mid = backend._local_model_id("moonshine", name)
+            inv[mid] = {"engine": "moonshine", "model": name, "architecture": None}
+        self.discovery.return_value = inv
+        picked = backend._local_model_id("moonshine", "model-69")
+        self.assertTrue(backend.set_selected_model(picked))
+        catalog = backend.model_catalog()
+        self.assertEqual(len(catalog), backend.MAX_CATALOG_MODELS)
+        self.assertTrue(any(m["id"] == picked for m in catalog))
+        self.assertLess(len(json.dumps(catalog).encode()), backend.MAX_QML_OUTPUT_BYTES)
+
+    def test_local_transcript_does_not_inject_diagnostics(self):
+        self.assertEqual(backend._extract_voxtype_text(
+            'Loading audio file: "test.wav"\nAudio format: 16000 Hz\n'
+            'Processing 16000 samples (1.00s)...\n\nHello.\n'), "Hello.")
+        self.assertEqual(backend._extract_voxtype_text(
+            'Processing 16000 samples (1.00s)...\nNo speech detected, skipping transcription.\n'), "")
+        self.assertEqual(backend._extract_voxtype_text("Unexpected backend diagnostic"), "")
+
+    def test_new_dedicated_model_is_opt_in_verbatim_inline(self):
+        with patch("google.genai.Client") as client_type:
+            client = client_type.return_value
+            client.interactions.create.return_value = SimpleNamespace(output_text="Exact words")
+            self.assertEqual(backend._cloud_transcription_operation(b"RIFF test", "gemini-transcribe-1", "fixture"), "Exact words")
+            call = client.interactions.create.call_args.kwargs
+            self.assertEqual(call["model"], "gemini-transcribe-1")
+            self.assertEqual(call["generation_config"], {"transcription_config": {"mode": {"type": "verbatim"}}})
+            self.assertFalse(call["store"])
+            client.files.upload.assert_not_called()
+            client.models.generate_content.assert_not_called()
 
     def test_dedicated_cloud_transcription_uses_inline_audio(self):
         interaction = SimpleNamespace(output_text="  Cloud result  ")
@@ -611,6 +718,7 @@ class TestFlowBackend(unittest.TestCase):
         response = SimpleNamespace(text="Flash result")
         for model, level in [
             ("gemini-3.8-flash", "LOW"),
+            ("gemini-3.5-flash-lite", "LOW"),
         ]:
             with patch("google.genai.Client") as client_type:
                 client = client_type.return_value
@@ -627,7 +735,7 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_cloud_models_persist_and_dispatch_without_changing_local_default(self):
         self.assertEqual(backend.get_selected_model(), backend.LOCAL_MODEL_ID)
-        for model in ("gemini-3.5-transcribe", "gemini-3.8-flash"):
+        for model in ("gemini-3.5-transcribe", "gemini-3.8-flash", "gemini-transcribe-1", "gemini-3.5-flash-lite"):
             self.assertTrue(backend.set_selected_model(model))
             self.assertEqual(backend.get_current_state()["model"], model)
             with patch.object(backend, "_transcribe_cloud", return_value="hello") as cloud:
@@ -643,6 +751,7 @@ class TestFlowBackend(unittest.TestCase):
             (None, "Transcription Error"),
         ]:
             Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+            backend.update_runtime_state("recording", paused=False, pid=4242, model="gemini-3.5-transcribe")
             with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
                 backend, "_transcribe_audio", side_effect=backend.CloudTranscriptionError(code)
             ), patch.object(backend, "pill_ipc") as ipc, patch.object(backend, "_inject_text") as inject:
@@ -873,6 +982,7 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_transcribing_status_does_not_expose_model_name(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        backend.update_runtime_state("recording", paused=False, pid=4242, model="gemini-3.5-transcribe")
         with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
             backend, "get_selected_model", return_value="gemini-3.5-transcribe"
         ), patch.object(backend, "_transcribe_audio", return_value="hello"), patch.object(
@@ -888,12 +998,23 @@ class TestFlowBackend(unittest.TestCase):
     def test_stop_rejects_oversized_audio_before_any_transcriber(self):
         with Path(backend.TEMP_AUDIO).open("wb") as handle:
             handle.truncate(backend.MAX_AUDIO_BYTES + 1)
+        backend.update_runtime_state("recording", paused=False, pid=4242, model="whisper-base.en")
         with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
             backend, "_transcribe_audio"
         ) as transcribe, patch.object(backend, "pill_ipc") as ipc:
             self.assertFalse(backend._stop_recording(pids=[4242]))
         transcribe.assert_not_called()
         ipc.assert_any_call("setStatus", "Audio too long")
+
+    def test_unpinned_recording_does_not_fall_back_to_cloud(self):
+        Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
+        with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
+            backend, "_transcribe_audio"
+        ) as transcribe, patch.object(backend, "pill_ipc") as ipc:
+            self.assertFalse(backend._stop_recording(pids=[4242]))
+        transcribe.assert_not_called()
+        ipc.assert_any_call("setStatus", "Recording model unavailable")
 
     def test_stop_transcribes_audio_after_capped_recorder_exits(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
@@ -1230,7 +1351,7 @@ class TestFlowBackend(unittest.TestCase):
             self.assertIn('modelState.ready ? modelState.selectedModel : ""', source)
         self.assertNotIn('if (root.selectedModel === modelId)', bar)
         self.assertNotIn('root.value = v', (REPO_ROOT / "FlowDropdown.qml").read_text())
-        self.assertIn('if (menuOpen) root.refreshStatus()', bar)
+        self.assertIn("root.refreshStatus(); modelCatalog.refresh()", bar)
         self.assertIn("property var actionQueue", service)
         self.assertIn('return "queued"', service)
         self.assertIn('command: [root.flowctlPath, "qml", "migrate-hotkeys"]', service)
@@ -1314,10 +1435,10 @@ class TestFlowBackend(unittest.TestCase):
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text()
         security = (REPO_ROOT / "SECURITY.md").read_text()
 
-        self.assertEqual(manifest["version"], "0.4.1")
-        self.assertIn("Omarchy Flow 0.4.1", settings)
-        self.assertIn("## [0.4.1] - 2026-12-24", changelog)
-        self.assertIn("| 0.4.x", security)
+        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertIn("Omarchy Flow 0.5.0", settings)
+        self.assertIn("## [0.5.0] - 2026-12-24", changelog)
+        self.assertIn("| 0.5.x", security)
 
 
 if __name__ == "__main__":

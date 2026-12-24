@@ -1,7 +1,7 @@
 # Omarchy Flow
 
 Omarchy Flow is a system-wide voice dictation plugin for Omarchy. It records
-speech from a selected microphone, transcribes it with local Whisper or Google
+speech from a selected microphone, transcribes it with installed local speech models or Google
 Gemini, and types the result into the focused application.
 
 | Dark application | Desktop |
@@ -11,8 +11,8 @@ Gemini, and types the result into the focused application.
 ## Features
 
 - A compact dictation pill with recording, pause, submit, and cancel controls
-- Local English transcription with Voxtype and Whisper `base.en`
-- Cloud transcription with dedicated speech and free-tier Gemini Flash options
+- Offline transcription with compatible speech models already installed in Voxtype
+- Explicit cloud transcription with dedicated Gemini Transcribe and Flash options
 - A theme-adaptive bar widget with quick actions and settings
 - Configurable microphone input, transcript handling, HUD position, and global shortcuts
 - Dependency and microphone diagnostics from the settings panel
@@ -24,8 +24,8 @@ Flow requires Omarchy with the current Quickshell-based shell. All
 transcription modes require Python 3, `ffmpeg`, and `wtype`. Install `wl-copy`
 if transcripts should also be copied to the clipboard.
 
-The local model additionally requires Voxtype and its Whisper `base.en` model.
-Gemini requires the `google-genai` Python package and a Gemini API key.
+Local transcription requires Voxtype and at least one compatible installed speech model.
+Gemini requires an up-to-date `google-genai` Python package and a Gemini API key.
 
 ## Installation
 
@@ -43,50 +43,52 @@ shortcuts.
 
 | Model ID | Provider | Operation |
 | --- | --- | --- |
-| `whisper-base.en` | Voxtype and Whisper | Local, offline English transcription with `base.en` |
-| `gemini-3.5-transcribe` | Google Gemini API | Cloud transcription through the Interactions API |
-| `gemini-3.8-flash` | Google Gemini API | Cloud transcription through content generation |
+| `whisper-base.en` | Voxtype | Default offline English transcription |
+| Installed local models | Voxtype | Offline engines and models detected from Voxtype |
+| `gemini-transcribe-1` | Google Gemini API | Dedicated verbatim speech transcription |
+| `gemini-3.5-flash-lite` | Google Gemini API | Low-latency general audio understanding |
+| `gemini-3.8-flash` | Google Gemini API | General audio understanding |
+| `gemini-3.5-transcribe` | Google Gemini API | Legacy dedicated transcription selection |
 
-Flow accepts only these model IDs. Other Gemini models, API providers, and
-local model IDs are not currently supported.
+Flow's menus, settings, and pill use the same backend catalog. Existing
+selections retain their exact model ID, and new installations default to local
+Whisper. Model changes during a recording apply to the next recording. A
+missing selected model is explicit and prevents recording; Flow never
+silently substitutes a different model or provider.
 
-The menu, settings, and pill all read this same backend catalog. Existing saved
-selections remain valid, and new installations still default to local Whisper.
-Selections are confirmed from saved backend state even if the model catalog
-cannot load. Unavailable state is shown explicitly and prevents a new recording.
-Model changes during a recording apply to the next recording; the pill continues
-to show the model handling the current audio.
-For everyday dictation, start with Gemini 3.5 Transcribe; Gemini 3.8 Flash remains
-available for general speech understanding. Both cloud options
-currently offer a free API tier, subject to project quotas and availability.
-A billing-enabled project can incur charges; model selection does not enforce
-free-tier billing. See Google's [pricing](https://ai.google.dev/gemini-api/docs/pricing)
-and [model catalog](https://ai.google.dev/gemini-api/docs/models).
+Cloud selections send microphone audio to Google only when explicitly chosen.
+Dedicated Transcribe 1 requests verbatim transcription, while the legacy
+transcription selection retains its prior behavior. Availability, quotas, and
+billing depend on the API project and model; see Google's
+[pricing](https://ai.google.dev/gemini-api/docs/pricing) and
+[model catalog](https://aistudio.google.com/docs/models). Flow does not enforce
+a free-tier billing limit. Recordings are sent inline with a 20 MiB cap and
+90-second operation deadline. Dedicated transcription requests `store=False`
+to avoid storing interaction objects; this does not override provider data
+policies.
 
-All cloud modes retain the 20 MiB recording cap and hard 90-second operation
-deadline. Recordings are sent inline; dedicated transcription uses `store=False`.
-If the pill reports **Cloud quota exceeded**, check the project's quota and billing
-or select another model. Flow never switches providers or sends local recordings
-to a cloud model automatically.
+## Local model setup
 
-## Local Whisper setup
-
-Install Voxtype and download the Whisper `base.en` model:
+Install Voxtype and download your preferred supported speech model through its
+own setup:
 
 ```sh
 voxtype setup model
+voxtype info engines --json
+voxtype info models --json
 ```
 
-Choose the Whisper engine and `base.en`. Verify the installation with:
+Open **Flow > Settings > Speech & behavior** and refresh the model list.
+Modern Voxtype versions report installed compatible local engines and models;
+Flow filters out unavailable, corrupt, and cloud models. Older Voxtype
+releases without machine-readable inventory retain the legacy
+`base.en` setup path. Flow does not download models automatically, run
+custom model commands, or change your Voxtype settings.
 
-```sh
-voxtype setup model --list
-```
-
-Open **Flow > Settings > Speech & behavior** and select **Local Whisper
-(base.en)**. Flow requests `base.en` explicitly, regardless of the default
-model configured in Voxtype. Audio processed by this mode remains on the
-computer.
+Each invocation uses a temporary private Voxtype configuration with the
+selected engine and model explicitly specified and Whisper forced into local
+mode. Audio processed by a supported local mode remains on the computer.
+The selected model must remain installed and supported when transcription starts.
 
 ## Gemini setup
 

@@ -10,6 +10,7 @@ Item {
   required property string flowctlPath
   property string selectedModel: ""
   property string recordingModel: ""
+  property string selectedProvider: ""
   property string toggleAction: "transcribe"
   property string audioSource: "default"
   property bool copyToClipboard: true
@@ -64,6 +65,7 @@ Item {
 
   signal closeRequested()
   signal modelRequested(string modelId)
+  signal refreshModelsRequested()
 
   function pageTitle() {
     if (root.settingsPage === "overview") return "Settings"
@@ -673,6 +675,15 @@ Item {
         onChanged: root.modelRequested(value)
       }
 
+      Button {
+        width: parent.width
+        text: "Refresh installed models"
+        foreground: root.foreground
+        accent: Commons.Color.accent
+        bordered: true
+        onClicked: root.refreshModelsRequested()
+      }
+
       Text {
         width: parent.width
         visible: root.recordingModel !== ""
@@ -746,9 +757,11 @@ Item {
           Text {
             width: parent.width
             text: !root.selectedModel ? "Model selection is not confirmed. Choose a model or wait for Flow to reconnect."
-              : root.selectedModel === "whisper-base.en"
-              ? "Whisper stays local. Audio is removed after transcription."
-              : "Cloud models send the recorded WAV to Google. Audio is removed after transcription."
+              : root.selectedProvider === "local"
+              ? "The selected local model stays on your device. Audio is removed after transcription."
+              : root.selectedProvider === "gemini"
+              ? "The selected cloud model sends the recorded WAV to Google. Audio is removed locally after transcription."
+              : "Model provider is not confirmed. Refresh installed models before recording."
             color: root.mutedForeground
             font.family: root.fontFamily
             font.pixelSize: Commons.Style.font.caption
@@ -1291,7 +1304,7 @@ Item {
           spacing: Commons.Style.space(3)
 
           Text {
-            text: "Omarchy Flow 0.4.1"
+            text: "Omarchy Flow 0.5.0"
             color: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Commons.Style.font.subtitle

@@ -17,7 +17,7 @@ Item {
   property int revision: 0
 
   function validModelId(value) {
-    return typeof value === "string" && /^[a-z0-9][a-z0-9.-]{0,63}$/.test(value)
+    return typeof value === "string" && /^[a-z0-9][a-z0-9.-]{0,127}$/.test(value)
   }
 
   function recordingCommand(action) {
@@ -98,7 +98,7 @@ Item {
     Component.onDestruction: if (running) running = false
   }
   Timer {
-    interval: 8000
+    interval: 13000
     running: root.saving
     onTriggered: { root.saving = false; saveProcess.running = false; Qt.callLater(root.refresh) }
   }

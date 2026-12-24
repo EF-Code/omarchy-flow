@@ -26,8 +26,9 @@ Scope {
         root.check(FlowPaths.localPath("https://example.invalid/flowctl") === "", "remote URL accepted as executable path")
         root.check(catalog.find("gemini-4-argon") === null, "paid-only model offered")
         root.check(catalog.find("gemini-3.8-flash") !== null, "Flash model missing")
-        root.check(catalog.find("gemini-3.5-flash-lite") === null, "removed Flash-Lite model offered")
-        root.check(catalog.models.length === 3, "unexpected model catalog size")
+        root.check(catalog.find("gemini-3.5-flash-lite") !== null, "Flash-Lite missing")
+        root.check(catalog.find("gemini-transcribe-1") !== null, "dedicated transcription missing")
+        root.check(catalog.models.length >= 5 && catalog.models.length <= 32, "unexpected model catalog size")
         root.check(catalog.dropdownOptions.length === catalog.models.length, "settings catalog differs")
         var before = JSON.stringify(catalog.models)
         root.check(!catalog.accept("x".repeat(16385)), "oversized input accepted")
@@ -48,7 +49,7 @@ Scope {
   }
 
   Timer {
-    interval: 7000
+    interval: 17000
     running: true
     onTriggered: {
       console.error("FLOW_MODEL_TEST_FAIL: catalog startup timeout")

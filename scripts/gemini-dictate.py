@@ -119,16 +119,196 @@ LEGACY_STATE_FILE = os.path.join(LEGACY_RUNTIME_DIR, "gemini_dictation.state")
 
 LOCAL_MODEL_ID = "whisper-base.en"
 LOCAL_VOXTYPE_MODEL = "base.en"
+# Only documented compiled offline speech-to-text engines. Cloud, remote
+# Whisper and custom executables are never discovered.
+LOCAL_ENGINES = {
+    "whisper": "Whisper", "parakeet": "Parakeet", "cohere": "Cohere",
+    "moonshine": "Moonshine", "sensevoice": "SenseVoice", "paraformer": "Paraformer",
+    "dolphin": "Dolphin", "omnilingual": "Omnilingual", "openvino": "OpenVINO Whisper",
+    "gguf": "GGUF ASR",
+}
+LOCAL_GGUF_ARCHITECTURES = frozenset({
+    "qwen3_asr", "moonshine", "moonshine_streaming", "gigaam", "parakeet", "sensevoice",
+})
+LOCAL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,57}\Z")
+MODEL_ID_RE = re.compile(r"[a-z0-9][a-z0-9.-]{0,127}\Z")
+MAX_CATALOG_MODELS = 32
+MODEL_DISCOVERY_TIMEOUT = 2
+MODEL_DISCOVERY_OUTPUT_BYTES = 128 * 1024
 
+# Existing cloud choices retain their model ID and request semantics. The
+# newly offered models are opt-in; no error causes another model to be used.
 SUPPORTED_MODELS = [
-    {"id": LOCAL_MODEL_ID, "name": "Local Whisper (base.en)", "title": "Local Whisper", "shortName": "Whisper", "desc": "base.en · Offline", "provider": "local"},
-    {"id": "gemini-3.5-transcribe", "name": "Gemini 3.5 Transcribe", "title": "Gemini 3.5 Transcribe", "shortName": "3.5 Transcribe", "desc": "Cloud · Dedicated transcription", "provider": "gemini"},
-    {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "title": "Gemini 3.8 Flash", "shortName": "3.8 Flash", "desc": "Cloud · Speech understanding", "provider": "gemini", "thinking_level": "low"},
+    {"id": LOCAL_MODEL_ID, "name": "Local Whisper (base.en)", "title": "Local Whisper", "shortName": "Whisper base.en", "desc": "base.en · Offline", "provider": "local"},
+    {"id": "gemini-transcribe-1", "name": "Gemini Transcribe 1", "title": "Gemini Transcribe 1", "shortName": "Transcribe 1", "desc": "Cloud · Verbatim transcription", "provider": "gemini", "route": "transcribe"},
+    {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash-Lite", "title": "Gemini 3.5 Flash-Lite", "shortName": "3.5 Flash-Lite", "desc": "Cloud · Lightweight dictation", "provider": "gemini", "route": "content", "thinking_level": "low"},
+    {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "title": "Gemini 3.8 Flash", "shortName": "3.8 Flash", "desc": "Cloud · Speech understanding", "provider": "gemini", "route": "content", "thinking_level": "low"},
+    {"id": "gemini-3.5-transcribe", "name": "Gemini 3.5 Transcribe (legacy)", "title": "Gemini 3.5 Transcribe", "shortName": "3.5 Transcribe", "desc": "Cloud · Legacy smart dictation", "provider": "gemini", "route": "legacy-transcribe"},
 ]
-
-DEFAULT_MODEL_ID = SUPPORTED_MODELS[0]["id"]
+DEFAULT_MODEL_ID = LOCAL_MODEL_ID
 SUPPORTED_MODEL_IDS = frozenset(model["id"] for model in SUPPORTED_MODELS)
 MODELS_BY_ID = {model["id"]: model for model in SUPPORTED_MODELS}
+
+
+def _local_model_id(engine, name):
+    if engine not in LOCAL_ENGINES or not isinstance(name, str) or not LOCAL_NAME_RE.fullmatch(name):
+        return None
+    if engine == "whisper" and name == LOCAL_VOXTYPE_MODEL:
+        return LOCAL_MODEL_ID
+    # Catalog filenames are case sensitive, including GGUF. Use reversible
+    # lowercase base32, not lossy normalization or an arbitrary model path.
+    encoded = base64.b32encode(name.encode("ascii")).decode("ascii").rstrip("=").lower()
+    model_id = f"voxtype-{engine}.{encoded}"
+    return model_id if MODEL_ID_RE.fullmatch(model_id) else None
+
+
+def _local_model_parts(model_id):
+    if model_id == LOCAL_MODEL_ID:
+        return "whisper", LOCAL_VOXTYPE_MODEL
+    if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+        return None
+    match = re.fullmatch(r"voxtype-([a-z]+)\.([a-z2-7]+)", model_id)
+    if not match or match[1] not in LOCAL_ENGINES:
+        return None
+    try:
+        token = match[2].upper()
+        name = base64.b32decode(token + "=" * (-len(token) % 8)).decode("ascii")
+    except (ValueError, UnicodeError):
+        return None
+    return (match[1], name) if _local_model_id(match[1], name) == model_id else None
+
+
+def _valid_model_id(model_id):
+    return isinstance(model_id, str) and (
+        model_id in SUPPORTED_MODEL_IDS or _local_model_parts(model_id) is not None
+    )
+
+
+@contextlib.contextmanager
+def _private_voxtype_config(engine="whisper", name=LOCAL_VOXTYPE_MODEL, architecture=None):
+    """Ephemeral private config prevents global remote/CLI Whisper or postprocess
+    commands from receiving audio selected as local within Flow.
+    """
+    if _local_model_id(engine, name) is None:
+        raise ValueError("unsupported local model")
+    if engine == "gguf" and (not isinstance(architecture, str) or architecture not in LOCAL_GGUF_ARCHITECTURES):
+        raise ValueError("unsupported local GGUF architecture")
+    _ensure_private_dir(RUNTIME_DIR)
+    with tempfile.TemporaryDirectory(prefix=".voxtype-", dir=RUNTIME_DIR) as directory:
+        path = os.path.join(directory, "config.toml")
+        config = f'engine = "{engine}"\n[whisper]\nmode = "local"\nbackend = "local"\n'
+        if engine == "whisper":
+            language = "en" if name.endswith(".en") else "auto"
+            config += f'model = "{name}"\nlanguage = "{language}"\n'
+        else:
+            config += f'[{engine}]\nmodel = "{name}"\n'
+            if engine == "gguf":
+                config += f'architecture = "{architecture}"\nstreaming = false\n'
+        # Flow supplies finalized recordings; avoid additional VAD model loads.
+        config += "[vad]\nenabled = false\n"
+        _write_private_text(path, config)
+        yield path
+
+
+def _parse_voxtype_inventory(engines, inventory):
+    """Accept only installed and non-corrupt choices of compiled local engines."""
+    if not isinstance(engines, list) or not isinstance(inventory, dict):
+        return {}
+    groups = inventory.get("engines")
+    if not isinstance(groups, dict):
+        return {}
+    local = {
+        item.get("name") for item in engines if isinstance(item, dict)
+        and isinstance(item.get("name"), str) and item["name"] in LOCAL_ENGINES
+        and item.get("compiled") is True and item.get("location", "local") == "local"
+    }
+    pending = inventory.get("pending_gguf", [])
+    blocked = {
+        item.get("name") for item in pending if isinstance(item, dict)
+        and isinstance(item.get("name"), str) and item.get("runnable") is not True
+    } if isinstance(pending, list) else set()
+    found = {}
+    for engine in sorted(local):
+        group = groups.get(engine, {})
+        entries = group.get("models", []) if isinstance(group, dict) else []
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict) or item.get("installed") is not True:
+                continue
+            if item.get("corrupt", False) is not False or item.get("verified") == "corrupt":
+                continue
+            name = item.get("name")
+            model_id = _local_model_id(engine, name)
+            if not model_id or name in blocked:
+                continue
+            architecture = item.get("architecture")
+            if engine == "gguf" and (not isinstance(architecture, str) or architecture not in LOCAL_GGUF_ARCHITECTURES):
+                continue
+            found[model_id] = {
+                "engine": engine, "model": name,
+                "architecture": architecture if engine == "gguf" else None,
+            }
+    return found
+
+
+def _discover_local_models():
+    """Read the bounded native inventory without download or model execution."""
+    try:
+        with _private_voxtype_config() as config:
+            prefix = ["voxtype", "--config", config]
+            args = {"text": True, "timeout": MODEL_DISCOVERY_TIMEOUT,
+                    "max_output_bytes": MODEL_DISCOVERY_OUTPUT_BYTES}
+            engines = _run_captured(prefix + ["info", "engines", "--json"], **args)
+            if engines.returncode == 0:
+                models = _run_captured(prefix + ["info", "models", "--json"], **args)
+                if models.returncode == 0:
+                    return _parse_voxtype_inventory(json.loads(engines.stdout), json.loads(models.stdout))
+            # Older releases list installed Whisper models explicitly. Keep
+            # only the original base.en route in that compatibility mode.
+            legacy = _run_captured(prefix + ["setup", "model", "--list"], **args)
+            if legacy.returncode == 0 and isinstance(legacy.stdout, str):
+                installed_section = False
+                for line in legacy.stdout.splitlines():
+                    if line.strip() == "Installed Whisper Models":
+                        installed_section = True
+                    elif installed_section and line and not line[0].isspace():
+                        break
+                    elif installed_section and re.match(r"^\s+base\.en(?:\s|$)", line):
+                        return {LOCAL_MODEL_ID: {"engine": "whisper", "model": LOCAL_VOXTYPE_MODEL, "architecture": None}}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError):
+        pass
+    return {}
+
+
+def model_catalog():
+    installed = _discover_local_models()
+    selected = get_selected_model()
+    base = dict(SUPPORTED_MODELS[0])
+    base["desc"] = "base.en · Offline · " + ("Installed" if LOCAL_MODEL_ID in installed else "Not detected")
+    entries = [base]
+
+    def display(model_id, spec):
+        engine, name = spec["engine"], spec["model"]
+        title = LOCAL_ENGINES[engine]
+        return {"id": model_id, "name": f"{title} ({name})", "title": f"{title} {name}",
+                "shortName": f"{title} {name}"[:32], "desc": "Offline · Installed", "provider": "local"}
+
+    # A previously selected model can disappear; preserve it visibly.
+    if selected != LOCAL_MODEL_ID and _local_model_parts(selected) and selected not in installed:
+        engine, name = _local_model_parts(selected)
+        missing = display(selected, {"engine": engine, "model": name})
+        missing["desc"] = "Offline · Not detected"
+        entries.append(missing)
+    # Retain the selected installed model when the bounded UI list fills up.
+    ordered = sorted(installed, key=lambda x: (x != selected, installed[x]["engine"], installed[x]["model"]))
+    for model_id in ordered:
+        if model_id != LOCAL_MODEL_ID and len(entries) < MAX_CATALOG_MODELS - (len(SUPPORTED_MODELS) - 1):
+            entries.append(display(model_id, installed[model_id]))
+    for model in SUPPORTED_MODELS[1:]:
+        entries.append({k: model[k] for k in ("id", "name", "title", "shortName", "desc", "provider")})
+    return entries
+
 
 # Application-owned resource ceilings. Ten minutes of 16 kHz mono PCM is
 # about 19.2 MB, leaving room for the WAV header inside the byte ceiling.
@@ -1246,37 +1426,13 @@ def diagnostics():
     add_tool("ffmpeg", "Audio recorder", True)
     add_tool("wtype", "Text insertion", True)
     add_tool("wl-copy", "Clipboard integration", False)
-    if selected_model == LOCAL_MODEL_ID:
-        add_tool("voxtype", "Local Whisper", True)
-        model_ready = False
-        model_detail = f"Run voxtype setup model and install {LOCAL_VOXTYPE_MODEL}"
-        try:
-            voxtype_ready = bool(_trusted_executable("voxtype"))
-        except OSError:
-            voxtype_ready = False
-        if voxtype_ready:
-            try:
-                result = _run_captured(
-                    ["voxtype", "setup", "model", "--list"],
-                    text=True,
-                    timeout=5,
-                )
-                installed_models = result.stdout if result.returncode == 0 else ""
-                model_ready = bool(
-                    re.search(
-                        rf"(?m)^\s*{re.escape(LOCAL_VOXTYPE_MODEL)}(?:\s|\()",
-                        installed_models,
-                    )
-                )
-                if model_ready:
-                    model_detail = f"{LOCAL_VOXTYPE_MODEL} installed"
-            except (OSError, subprocess.SubprocessError):
-                pass
+    if _local_model_parts(selected_model):
+        add_tool("voxtype", "Local speech recognition", True)
+        model_ready = selected_model in _discover_local_models()
+        _engine, name = _local_model_parts(selected_model)
         checks.append({
-            "id": "voxtype-model",
-            "label": "Local model",
-            "ok": model_ready,
-            "detail": model_detail,
+            "id": "voxtype-model", "label": "Local model", "ok": model_ready,
+            "detail": f"{name} installed" if model_ready else f"Install {name} with Voxtype",
             "required": True,
         })
     else:
@@ -1459,7 +1615,7 @@ def _read_selected_model(path):
     if raw is None:
         return None
     model_id = raw.strip()
-    if model_id in SUPPORTED_MODEL_IDS:
+    if _valid_model_id(model_id):
         return model_id
     if model_id:
         log("Ignoring unsupported model selection")
@@ -1474,8 +1630,11 @@ def get_selected_model():
 
 def set_selected_model(model_id):
     model_id = str(model_id).strip()
-    if model_id not in SUPPORTED_MODEL_IDS:
-        log("Rejected unsupported model selection")
+    if not _valid_model_id(model_id) or (
+        model_id != LOCAL_MODEL_ID and _local_model_parts(model_id)
+        and model_id not in _discover_local_models()
+    ):
+        log("Rejected unsupported or unavailable model selection")
         return False
     try:
         _ensure_private_dir(CONFIG_DIR)
@@ -1921,7 +2080,7 @@ def get_current_state():
     if rec:
         paused = _load_runtime_state().get("paused") is True
     recording_model = _load_runtime_state().get("model") if rec or _completed_recording_available() else ""
-    if recording_model not in SUPPORTED_MODEL_IDS:
+    if not _valid_model_id(recording_model):
         recording_model = ""
     return {
         "recording": rec,
@@ -1996,8 +2155,8 @@ def update_runtime_state(status, paused=False, pid=None, start_ticks=None, audio
             existing_model = _load_runtime_state().get("model")
         except Exception:
             existing_model = None
-        model = existing_model if existing_model in SUPPORTED_MODEL_IDS else get_selected_model()
-    if model not in SUPPORTED_MODEL_IDS:
+        model = existing_model if _valid_model_id(existing_model) else get_selected_model()
+    if not _valid_model_id(model):
         raise ValueError("unsupported runtime model")
     state_data = {
         "status": status,
@@ -2053,9 +2212,12 @@ def _start_recording(expected_model=None):
 
     model_choice = get_selected_model()
     if expected_model is not None and (
-        expected_model not in SUPPORTED_MODEL_IDS or expected_model != model_choice
+        not _valid_model_id(expected_model) or expected_model != model_choice
     ):
         pill_ipc("setStatus", "Model changed; try again")
+        return False
+    if _local_model_parts(model_choice) and model_choice not in _discover_local_models():
+        pill_ipc("setStatus", "Local model unavailable")
         return False
 
     log("Starting audio recording")
@@ -2403,25 +2565,29 @@ def _completed_recording_available():
 
 def _extract_voxtype_text(output):
     clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output or "")
-    parts = re.split(r"Transcription completed in [^\n]+", clean, maxsplit=1)
-    if len(parts) > 1 and parts[-1].strip():
+    if any(line.strip() == "No speech detected, skipping transcription." for line in clean.splitlines()):
+        return ""
+    parts = re.split(r"(?m)^Transcription completed in [^\n]+\n", clean, maxsplit=1)
+    if len(parts) == 2:
         return parts[-1].strip()
-
-    lines = []
-    for line in clean.splitlines():
-        value = line.strip()
-        if not value:
-            continue
-        if re.match(r"^(Loading|Audio format|Processing)\b", value):
-            continue
-        if re.match(r"^(INFO|WARN|ERROR)(?:\s|:|$)", value):
-            continue
-        lines.append(value)
-    return " ".join(lines).strip()
+    # Modern Voxtype transcribe prints diagnostics then a blank separator and
+    # the literal transcript. Unknown or partial output is not a transcript.
+    lines = clean.splitlines()
+    saw_processing = False
+    for index, line in enumerate(lines):
+        if line.startswith("Processing ") and " samples (" in line:
+            saw_processing = True
+        if saw_processing and not line.strip():
+            return "\n".join(lines[index+1:]).strip()
+    return ""
 
 
 class MissingApiKeyError(RuntimeError):
     """Raised when a cloud model is selected without a configured API key."""
+
+
+class LocalModelUnavailableError(RuntimeError):
+    """A pinned local model disappeared or cannot be discovered."""
 
 
 class CloudTranscriptionError(RuntimeError):
@@ -2443,23 +2609,25 @@ class CloudTranscriptionError(RuntimeError):
         super().__init__(self.status)
 
 
-def _transcribe_local(target_audio):
-    result = _run_captured(
-        ["voxtype", "--model", LOCAL_VOXTYPE_MODEL, "transcribe", target_audio],
-        text=True,
-        timeout=120,
-    )
+def _transcribe_local(target_audio, model_choice=LOCAL_MODEL_ID):
+    deadline = time.monotonic() + TRANSCRIBE_DEADLINE_SECONDS
+    available = _discover_local_models().get(model_choice)
+    if available is None:
+        raise LocalModelUnavailableError
+    engine, name = available["engine"], available["model"]
+    with _private_voxtype_config(engine, name, available["architecture"]) as config:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("local transcription deadline exceeded")
+        # Exact engine/model config avoids ambiguous model aliases, for
+        # example Moonshine base versus Whisper base.
+        result = _run_captured(
+            ["voxtype", "--config", config, "--engine", engine, "transcribe", target_audio],
+            text=True, timeout=remaining,
+        )
     if result.returncode != 0:
-        raise RuntimeError("voxtype returned a non-zero exit code")
-    txt = _extract_voxtype_text(result.stdout)
-    # Strict transcript ceiling
-    if len(txt) > MAX_TRANSCRIPT_CHARS:
-        txt = txt[:MAX_TRANSCRIPT_CHARS]
-    if len(txt.encode("utf-8")) > MAX_TRANSCRIPT_BYTES:
-        # Truncate to byte ceiling
-        b = txt.encode("utf-8")[:MAX_TRANSCRIPT_BYTES]
-        txt = b.decode("utf-8", errors="ignore")
-    return txt
+        raise RuntimeError("local transcription failed")
+    return _bounded_transcript(_extract_voxtype_text(result.stdout))
 
 
 def _bounded_transcript(text):
@@ -2488,7 +2656,7 @@ def _cloud_transcription_operation(
             retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
-    if model_choice == "gemini-3.5-transcribe":
+    if model["route"] in {"transcribe", "legacy-transcribe"}:
         # Recordings are capped well below the Interactions API inline limit.
         # One request avoids File API upload, processing, and delete round trips
         # for ephemeral dictation audio.
@@ -2499,7 +2667,8 @@ def _cloud_transcription_operation(
                 "data": base64.b64encode(audio_bytes).decode("ascii"),
                 "mime_type": "audio/wav",
             }],
-            generation_config={"transcription_config": {"mode": "smart"}},
+            generation_config={"transcription_config": {"mode": "smart"}}
+            if model["route"] == "legacy-transcribe" else {"transcription_config": {"mode": {"type": "verbatim"}}},
             store=False,
         )
         return _bounded_transcript(getattr(interaction, "output_text", ""))
@@ -2671,9 +2840,9 @@ def _transcribe_cloud(target_audio, model_choice):
 
 
 def _transcribe_audio(target_audio, model_choice):
-    if model_choice == LOCAL_MODEL_ID:
-        return _transcribe_local(target_audio)
-    if model_choice in SUPPORTED_MODEL_IDS:
+    if _local_model_parts(model_choice):
+        return _transcribe_local(target_audio, model_choice)
+    if model_choice in MODELS_BY_ID and MODELS_BY_ID[model_choice]["provider"] == "gemini":
         return _transcribe_cloud(target_audio, model_choice)
     raise ValueError("unsupported model selection")
 
@@ -2742,8 +2911,8 @@ def _stop_recording(auto_submit=False, pids=None):
 
     recording_state = _load_runtime_state()
     recording_model = recording_state.get("model")
-    if recording_model not in SUPPORTED_MODEL_IDS:
-        recording_model = get_selected_model()
+    # A missing/invalid recording identity must never route captured audio
+    # to today's selection, which might be a cloud provider.
     log(f"Stopping audio recording (auto_submit={auto_submit})")
     stopped = [_terminate_recorder(pid, signal.SIGINT) for pid in pids]
     if not all(stopped):
@@ -2761,6 +2930,9 @@ def _stop_recording(auto_submit=False, pids=None):
     log(f"Recording finalized; transcribing with model {model_choice}")
     pill_ipc("setTranscribing", "Transcribing...")
     try:
+        if not _valid_model_id(model_choice):
+            pill_ipc("setStatus", "Recording model unavailable")
+            return False
         # Validate audio via descriptor-relative checks and size ceiling
         if target_audio is None:
             pill_ipc("setStatus", "Audio too short")
@@ -2808,6 +2980,9 @@ def _stop_recording(auto_submit=False, pids=None):
             text = _transcribe_audio(target_audio, model_choice)
             if time.monotonic() > op_deadline:
                 raise TimeoutError("operation deadline exceeded")
+        except LocalModelUnavailableError:
+            pill_ipc("setStatus", "Local model unavailable")
+            return False
         except MissingApiKeyError:
             log("Gemini API key not configured")
             pill_ipc("setStatus", "No API Key")
@@ -2893,7 +3068,11 @@ def _qml_gateway(action_args):
     action = action_args[0]
     if action in {"stop", "done", "transcribe", "submit", "send", "toggle", "toggle-submit"}:
         timeout = 125
-    elif action in {"status", "model", "get-model", "settings", "get-settings", "list-models"}:
+    elif action == "list-models":
+        timeout = 10
+    elif action in {"set-model", "start"}:
+        timeout = 12
+    elif action in {"status", "model", "get-model", "settings", "get-settings"}:
         timeout = 2
     elif action == "set-setting":
         timeout = 4
@@ -3022,7 +3201,7 @@ if __name__ == "__main__":
         print(json.dumps(result, separators=(",", ":")))
         success = result["ok"] is True
     elif action == "list-models":
-        print(json.dumps(SUPPORTED_MODELS, indent=2))
+        print(json.dumps(model_catalog(), separators=(",", ":")))
         success = True
     else:
         print(_usage(), file=sys.stderr)

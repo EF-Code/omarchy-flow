@@ -4,6 +4,7 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
+| 0.5.x   | :white_check_mark: |
 | 0.4.x   | :white_check_mark: |
 | 0.3.x   | :white_check_mark: |
 | < 0.3.0 | :x:                |
@@ -30,6 +31,11 @@ If you discover a security vulnerability within Omarchy Flow, please do not open
   resolves a mutable predictable pathname. The capture is discovered via descriptor-validated `audio_path` and strict
   `20 MiB` ceilings. Transcribed text is not written to the Flow log and is
   truncated to `20k` chars / `64 KiB` before any clipboard/typing.
+- Local discovery reads only bounded Voxtype catalog output and accepts installed,
+  compiled, allowed offline ASR models. Audio is transcribed through an ephemeral
+  private Voxtype config, without loading the user's normal remote/CLI engine or
+  post-processing settings. Missing models fail closed; no automatic download or
+  cloud fallback is attempted.
 - The selected transcription model is pinned in private runtime state when a
   recording starts. Changing settings during an active recording affects the
   next recording and cannot silently redirect already captured local-mode
