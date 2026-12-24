@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1297,15 +1298,25 @@ class TestFlowBackend(unittest.TestCase):
             "status": 2,
         })
 
+    def test_qml_commons_singletons_are_qualified(self):
+        """Qt 6.12 introduces QtQuick.Color, shadowing Omarchy's Color."""
+        for path in sorted(REPO_ROOT.glob("*.qml")):
+            source = path.read_text()
+            if re.search(r"^import qs\.Commons\b", source, re.MULTILINE):
+                self.assertRegex(source, r"(?m)^import qs\.Commons as Commons$",
+                                 msg=path.name)
+                self.assertNotRegex(source, r"(?<![.\w])(?:Color|Border|Style)\.",
+                                    msg=path.name)
+
     def test_release_version_is_synchronised(self):
         manifest = json.loads((REPO_ROOT / "manifest.json").read_text())
         settings = (REPO_ROOT / "SettingsView.qml").read_text()
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text()
         security = (REPO_ROOT / "SECURITY.md").read_text()
 
-        self.assertEqual(manifest["version"], "0.4.0")
-        self.assertIn("Omarchy Flow 0.4.0", settings)
-        self.assertIn("## [0.4.0] - 2026-08-30", changelog)
+        self.assertEqual(manifest["version"], "0.4.1")
+        self.assertIn("Omarchy Flow 0.4.1", settings)
+        self.assertIn("## [0.4.1] - 2026-12-24", changelog)
         self.assertIn("| 0.4.x", security)
 
 

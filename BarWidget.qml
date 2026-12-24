@@ -1,7 +1,7 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "FlowPaths.js" as FlowPaths
 
@@ -116,7 +116,7 @@ BarWidget {
     iconComponent: flowIcon
     active: root.isRecording
     useActiveColor: true
-    activeColor: root.isPaused ? "#FBBF24" : Color.accent
+    activeColor: root.isPaused ? "#FBBF24" : Commons.Color.accent
 
     tooltipText: root.isRecording
       ? ("Omarchy Flow: " + (root.isPaused ? "Paused" : "Recording") + " (" + root.displayedModel + ") — Left-Click for Menu")
@@ -142,38 +142,38 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.menuOpen
-    contentWidth: menuPopup.fittedContentWidth(Style.space(320))
+    contentWidth: menuPopup.fittedContentWidth(Commons.Style.space(320))
     contentHeight: menuPopup.fittedContentHeight(menuColumn.implicitHeight)
 
-    readonly property color foreground: Color.popups.text
+    readonly property color foreground: Commons.Color.popups.text
     readonly property color mutedForeground: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.68)
 
     Column {
       id: menuColumn
       anchors.fill: parent
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       Row {
         width: parent.width
-        spacing: Style.space(10)
+        spacing: Commons.Style.space(10)
 
         Loader {
-          width: Style.space(28)
-          height: Style.space(32)
+          width: Commons.Style.space(28)
+          height: Commons.Style.space(32)
           anchors.verticalCenter: parent.verticalCenter
           sourceComponent: flowIcon
         }
 
         Column {
-          width: parent.width - Style.space(38)
-          spacing: Style.space(2)
+          width: parent.width - Commons.Style.space(38)
+          spacing: Commons.Style.space(2)
           anchors.verticalCenter: parent.verticalCenter
 
           Text {
             text: "Omarchy Flow"
             color: menuPopup.foreground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.subtitle
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.subtitle
             font.bold: true
             textFormat: Text.PlainText
           }
@@ -183,8 +183,8 @@ BarWidget {
               ? ((root.isPaused ? "Paused · " : "Recording · ") + root.displayedModel)
               : (root.canRecord ? "Ready to dictate" : "Model unavailable")
             color: menuPopup.mutedForeground
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.caption
+            font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+            font.pixelSize: Commons.Style.font.caption
             textFormat: Text.PlainText
           }
         }
@@ -195,8 +195,8 @@ BarWidget {
       Text {
         text: modelState.recordingModel ? "Speech model for next recording" : "Speech model"
         color: menuPopup.foreground
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Style.font.caption
+        font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+        font.pixelSize: Commons.Style.font.caption
         font.bold: true
         textFormat: Text.PlainText
       }
@@ -204,8 +204,8 @@ BarWidget {
       Column {
         id: modelColumn
         width: parent.width
-        height: root.modelOptions.length * Style.space(44) + Math.max(0, root.modelOptions.length - 1) * Style.space(4)
-        spacing: Style.space(4)
+        height: root.modelOptions.length * Commons.Style.space(44) + Math.max(0, root.modelOptions.length - 1) * Commons.Style.space(4)
+        spacing: Commons.Style.space(4)
 
         Repeater {
           model: root.modelOptions
@@ -216,34 +216,34 @@ BarWidget {
             required property int index
 
             width: modelColumn.width
-            height: Style.space(44)
+            height: Commons.Style.space(44)
             readonly property bool selected: root.selectedModel === modelData.id
             readonly property bool hovered: modelMouse.containsMouse
             opacity: actionProcess.running || root.modelBusy ? 0.55 : 1.0
             color: selected
-              ? Style.selectedFillFor(menuPopup.foreground, Color.accent)
-              : hovered ? Style.hoverFillFor(menuPopup.foreground, Color.accent) : "transparent"
+              ? Commons.Style.selectedFillFor(menuPopup.foreground, Commons.Color.accent)
+              : hovered ? Commons.Style.hoverFillFor(menuPopup.foreground, Commons.Color.accent) : "transparent"
             borderSpec: selected
-              ? Border.controlSpec("selected", menuPopup.foreground, Color.accent)
-              : hovered ? Border.controlSpec("hover-cursor", menuPopup.foreground, Color.accent) : Border.none()
+              ? Commons.Border.controlSpec("selected", menuPopup.foreground, Commons.Color.accent)
+              : hovered ? Commons.Border.controlSpec("hover-cursor", menuPopup.foreground, Commons.Color.accent) : Commons.Border.none()
 
             Row {
               anchors.fill: parent
-              anchors.leftMargin: Style.space(10)
-              anchors.rightMargin: Style.space(10)
-              spacing: Style.space(8)
+              anchors.leftMargin: Commons.Style.space(10)
+              anchors.rightMargin: Commons.Style.space(10)
+              spacing: Commons.Style.space(8)
 
               Column {
                 width: parent.width - checkSlot.width - parent.spacing
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(1)
+                spacing: Commons.Style.space(1)
 
                 Text {
                   width: parent.width
                   text: modelData.title
                   color: menuPopup.foreground
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.body
+                  font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.body
                   font.bold: modelRow.selected
                   elide: Text.ElideRight
                   textFormat: Text.PlainText
@@ -253,8 +253,8 @@ BarWidget {
                   width: parent.width
                   text: modelData.desc
                   color: menuPopup.mutedForeground
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.caption
+                  font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.caption
                   elide: Text.ElideRight
                   textFormat: Text.PlainText
                 }
@@ -262,16 +262,16 @@ BarWidget {
 
               Item {
                 id: checkSlot
-                width: Style.space(16)
+                width: Commons.Style.space(16)
                 height: parent.height
 
                 Text {
                   anchors.centerIn: parent
                   visible: modelRow.selected
                   text: "✓"
-                  color: Color.accent
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.body
+                  color: Commons.Color.accent
+                  font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.body
                   font.bold: true
                   textFormat: Text.PlainText
                 }
@@ -295,21 +295,21 @@ BarWidget {
       Text {
         text: root.isRecording ? "Recording controls" : "Quick actions"
         color: menuPopup.foreground
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Style.font.caption
+        font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+        font.pixelSize: Commons.Style.font.caption
         font.bold: true
         textFormat: Text.PlainText
       }
 
       Row {
         width: parent.width
-        spacing: Style.space(6)
+        spacing: Commons.Style.space(6)
 
         Button {
           visible: !root.isRecording
           text: "Start dictation"
           foreground: menuPopup.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           enabled: !actionProcess.running && !root.modelBusy && root.canRecord
           onClicked: root.closeAfterAction("start")
@@ -319,7 +319,7 @@ BarWidget {
           visible: !root.isRecording
           text: "Start & submit"
           foreground: menuPopup.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           enabled: !actionProcess.running && !root.modelBusy && (root.isRecording || root.canRecord)
           onClicked: root.closeAfterAction("toggle-submit")
@@ -329,7 +329,7 @@ BarWidget {
           visible: root.isRecording
           text: root.isPaused ? "Resume" : "Pause"
           foreground: menuPopup.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           enabled: !actionProcess.running
           onClicked: root.closeAfterAction("pause")
@@ -339,7 +339,7 @@ BarWidget {
           visible: root.isRecording
           text: "Transcribe"
           foreground: menuPopup.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           enabled: !actionProcess.running
           onClicked: root.closeAfterAction("stop")
@@ -349,7 +349,7 @@ BarWidget {
           visible: root.isRecording
           text: "Cancel"
           foreground: menuPopup.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           enabled: !actionProcess.running
           onClicked: root.closeAfterAction("cancel")
@@ -360,8 +360,8 @@ BarWidget {
         width: parent.width
         text: "Left-click opens this menu · Right-click is a quick recording action"
         color: menuPopup.mutedForeground
-        font.family: root.bar ? root.bar.fontFamily : Style.font.family
-        font.pixelSize: Style.font.caption
+        font.family: root.bar ? root.bar.fontFamily : Commons.Style.font.family
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -371,7 +371,7 @@ BarWidget {
         text: "Settings  ›"
         leftAlign: true
         foreground: menuPopup.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         bordered: true
         enabled: !actionProcess.running && !root.modelBusy
         onClicked: root.openSettings()
@@ -385,7 +385,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.settingsOpen
-    contentWidth: settingsPopup.fittedContentWidth(Style.space(500))
+    contentWidth: settingsPopup.fittedContentWidth(Commons.Style.space(500))
     contentHeight: settingsPopup.fittedContentHeight(settingsView.implicitHeight)
 
     SettingsView {

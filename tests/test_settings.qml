@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import qs.Commons as Commons
 import "FlowPaths.js" as FlowPaths
 
 Scope {
@@ -10,6 +11,7 @@ Scope {
 
   SettingsView { id: settings; flowctlPath: root.path("fixtures/slow-settings"); modelOptions: [] }
   SettingsView { id: failedWrite; flowctlPath: root.path("fixtures/settings-write-fails"); modelOptions: [] }
+  FlowDropdown { id: paletteProbe; value: "second"; options: ["first", "second"] }
 
   Timer {
     interval: 50
@@ -18,6 +20,12 @@ Scope {
     onTriggered: {
       try {
         if (root.stage === 0) {
+          root.check(String(settings.foreground) === String(Commons.Color.popups.text), "settings theme text unresolved")
+          root.check(String(paletteProbe.foreground) === String(Commons.Color.popups.text), "dropdown theme text unresolved")
+          root.check(String(paletteProbe.background) === String(Commons.Color.popups.background), "dropdown theme background unresolved")
+          root.check(String(paletteProbe.popupBorder) === String(Commons.Color.popups.border), "dropdown theme border unresolved")
+          root.check(String(paletteProbe.accent) === String(Commons.Color.accent), "dropdown theme accent unresolved")
+          root.check(paletteProbe.currentLabel() === "second", "dropdown selection changed")
           settings.setLocalPreference("hud_position", "top")
           for (var i = 0; i < 50; i++) settings.setLocalPreference("copy_to_clipboard", i % 2 === 0)
           settings.setLocalPreference("waveform_enabled", false)

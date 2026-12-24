@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-24
+
 ### Added
 - Load every model selector and pill label from one bounded backend catalog, including a QML runtime regression test for malformed catalogs.
 
 ### Fixed
+- Qualify Omarchy Commons theme and style singletons to avoid Qt 6.12 Color type shadowing in the bar menu, dropdown and settings.
 - Resolve both `qs:///` and `file:///` script URLs so newer Quickshell versions can launch Flow controls and synchronize the displayed model.
 - Show fixed, actionable quota, access, model-availability, service, and timeout messages without displaying raw cloud error text.
 - Keep the pill's displayed model unchanged when an overlapping model write is rejected as busy.
