@@ -65,6 +65,8 @@ Scope {
           if (!failedWrite.ready || timedOutCatalog.attempts < 2) return
           root.check(failedWrite.selectedModel === "gemini-transcribe-1", "failed local write masks saved cloud")
           root.check(!malformedCatalog.ready && !timedOutCatalog.ready, "bad catalog marked ready")
+          root.check(menuState.acceptStatus(JSON.stringify({model:"model-unavailable",selection_retired:false,selection_unavailable:true,recording:false,paused:false,recording_model:""})), "unavailable state not recognized")
+          root.check(menuState.selectionUnavailable && menuState.recordingCommand("start").length === 0, "unavailable state permits recording")
           root.check(!menuState.acceptStatus("x".repeat(8193)), "oversized status accepted")
           root.check(!menuState.acceptStatus('{"model":"local<script>","recording":false,"paused":false,"recording_model":""}'), "malformed ID accepted")
           menuState.invalidate()

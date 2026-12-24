@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Select local models with an isolated Voxtype config, never inherit global remote or post-processing settings, and fail closed for a missing pinned model.
+- Require explicit reselection for invalid authoritative preferences and hold validated recording descriptors during transcription.
 
 ## [0.4.1] - 2026-12-24
 

@@ -9,6 +9,7 @@ Item {
   property bool ready: false
   property string selectedModel: ""
   property bool selectionRetired: false
+  property bool selectionUnavailable: false
   property string recordingModel: ""
   property bool isRecording: false
   property bool isPaused: false
@@ -23,7 +24,7 @@ Item {
 
   function recordingCommand(action) {
     if (action !== "start" && action !== "toggle" && action !== "toggle-submit") return []
-    if (action === "start" && (!root.ready || root.saving || root.selectionRetired)) return []
+    if (action === "start" && (!root.ready || root.saving || root.selectionRetired || root.selectionUnavailable)) return []
     // A toggle can always reach stop. If cached status is stale, the sentinel
     // prevents the backend from turning that stop into a fresh capture.
     var expected = root.ready && !root.saving ? root.selectedModel : "unconfirmed"
@@ -64,7 +65,8 @@ Item {
       if (typeof data.recording_model !== "string") return false
       if (data.recording_model !== "" && !validModelId(data.recording_model)) return false
       if (data.recording && !data.recording_model) return false
-      if (typeof data.selection_retired !== "boolean") return false
+      if (typeof data.selection_retired !== "boolean" || typeof data.selection_unavailable !== "boolean") return false
+      root.selectionUnavailable = data.selection_unavailable
       root.selectionRetired = data.selection_retired
       root.selectedModel = data.model
       root.recordingModel = data.recording_model

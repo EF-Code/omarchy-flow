@@ -14,10 +14,10 @@ BarWidget {
   readonly property bool isPaused: modelState.isPaused
   readonly property string selectedModel: modelState.ready ? modelState.selectedModel : ""
   readonly property bool modelBusy: modelState.saving
-  readonly property bool canRecord: modelState.ready && !modelBusy && !modelState.selectionRetired
+  readonly property bool canRecord: modelState.ready && !modelBusy && !modelState.selectionRetired && !modelState.selectionUnavailable
   readonly property string displayedModel: {
     var model = modelCatalog.find(modelState.displayedModel)
-    return model ? model.shortName : (modelState.displayedModel || "Model unavailable")
+    return model ? model.shortName : (modelState.selectionUnavailable ? "Model unavailable" : modelState.displayedModel || "Model unavailable")
   }
   property bool menuOpen: false
   property bool settingsOpen: false
@@ -408,6 +408,7 @@ BarWidget {
       flowctlPath: root.flowctlPath
       selectedModel: root.selectedModel
       selectionRetired: modelState.selectionRetired
+      selectionUnavailable: modelState.selectionUnavailable
       recordingModel: modelState.ready ? modelState.recordingModel : ""
       modelOptions: modelCatalog.dropdownOptions
       selectedProvider: {

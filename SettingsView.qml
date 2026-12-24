@@ -11,6 +11,7 @@ Item {
   property string selectedModel: ""
   property string recordingModel: ""
   property bool selectionRetired: false
+  property bool selectionUnavailable: false
   property string selectedProvider: ""
   property string toggleAction: "transcribe"
   property string audioSource: "default"
@@ -667,7 +668,7 @@ Item {
       FlowDropdown {
         width: parent.width
         showLabel: false
-        value: root.selectionRetired ? "Previous cloud model retired" : (root.selectedModel || "Model unavailable")
+        value: root.selectionRetired ? "Previous cloud model retired" : (root.selectionUnavailable ? "Model unavailable" : root.selectedModel || "Model unavailable")
         options: root.modelOptions
         foreground: root.foreground
         background: Commons.Color.popups.background
@@ -758,6 +759,7 @@ Item {
           Text {
             width: parent.width
             text: root.selectionRetired ? "The previous cloud model is retired. Select Gemini Transcribe 1 or an installed local model to resume dictation."
+              : root.selectionUnavailable ? "The saved model could not be validated. Choose a model explicitly."
               : !root.selectedModel ? "Model selection is not confirmed. Choose a model or wait for Flow to reconnect."
               : root.selectedProvider === "local"
               ? "The selected local model stays on your device. Audio is removed after transcription."

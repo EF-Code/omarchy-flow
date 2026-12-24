@@ -51,7 +51,8 @@ Flow's menus, settings, and pill use the same backend catalog. Existing local se
 default to local Whisper. Gemini Transcribe 1 is the only cloud choice. If an
 older cloud model was selected, it stays marked as retired until you explicitly
 select Gemini Transcribe 1 or an installed local model. No recording or cloud
-request is started in the meantime. Model changes during a recording apply to the next recording. A
+request is started in the meantime. An invalid or unreadable saved selection
+also requires explicitly choosing a model; a stale legacy preference is not used. Model changes during a recording apply to the next recording. A
 missing selected model is explicit and prevents recording; Flow never
 silently substitutes a different model or provider.
 

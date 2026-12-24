@@ -29,13 +29,17 @@ If you discover a security vulnerability within Omarchy Flow, please do not open
   (`mkdtemp .cap-*` with `0o700`); a validated exclusive inode is held open and
   passed to ffmpeg via `/proc/self/fd`, so narrowly scoped overwrite mode never
   resolves a mutable predictable pathname. The capture is discovered via descriptor-validated `audio_path` and strict
-  `20 MiB` ceilings. Transcribed text is not written to the Flow log and is
+  `20 MiB` ceilings. The validated read descriptor remains open through
+  transcription; a missing or invalid authoritative capture cannot select an
+  unrelated recording. Transcribed text is not written to the Flow log and is
   truncated to `20k` chars / `64 KiB` before any clipboard/typing.
 - Local discovery reads only bounded Voxtype catalog output and accepts installed,
   compiled, allowed offline ASR models. Audio is transcribed through an ephemeral
   private Voxtype config, without loading the user's normal remote/CLI engine or
   post-processing settings. Missing models fail closed; no automatic download or
-  cloud fallback is attempted. Retired cloud selections cannot start or route a recording; select a supported replacement explicitly.
+  cloud fallback is attempted. Retired cloud selections cannot start or route a recording; select a supported replacement explicitly. An invalid authoritative saved
+  model likewise requires explicit reselection; legacy settings are considered
+  only when the primary file is absent.
 - The selected transcription model is pinned in private runtime state when a
   recording starts. Changing settings during an active recording affects the
   next recording and cannot silently redirect already captured local-mode
