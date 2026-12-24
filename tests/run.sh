@@ -10,7 +10,8 @@ TEST_XDG_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/omarchy-flow-tests.XXXXXX")"
 TEST_CONFIG_HOME="$TEST_XDG_ROOT/config"
 TEST_RUNTIME_DIR="$TEST_XDG_ROOT/runtime"
 TEST_STATE_HOME="$TEST_XDG_ROOT/state"
-mkdir -m 700 "$TEST_CONFIG_HOME" "$TEST_RUNTIME_DIR" "$TEST_STATE_HOME"
+TEST_DATA_HOME="$TEST_XDG_ROOT/data"
+mkdir -m 700 "$TEST_CONFIG_HOME" "$TEST_RUNTIME_DIR" "$TEST_STATE_HOME" "$TEST_DATA_HOME"
 cleanup() {
   rm -rf -- "$TEST_XDG_ROOT"
 }
@@ -18,6 +19,7 @@ trap cleanup EXIT
 export XDG_CONFIG_HOME="$TEST_CONFIG_HOME"
 export XDG_RUNTIME_DIR="$TEST_RUNTIME_DIR"
 export XDG_STATE_HOME="$TEST_STATE_HOME"
+export XDG_DATA_HOME="$TEST_DATA_HOME"
 
 if [[ -n "${OMARCHY_FLOW_PYTHON:-}" && -x "$OMARCHY_FLOW_PYTHON" ]]; then
   PYTHON_BIN="$OMARCHY_FLOW_PYTHON"
@@ -57,7 +59,7 @@ cp FlowModelCatalog.qml "$TEST_XDG_ROOT/qml/FlowModelCatalog.qml"
 cp FlowPaths.js "$TEST_XDG_ROOT/qml/FlowPaths.js"
 cp scripts/flowctl scripts/gemini-dictate.py "$TEST_XDG_ROOT/qml/scripts/"
 cp tests/test_models.qml "$TEST_XDG_ROOT/qml/shell.qml"
-QML_MODEL_OUTPUT="$(QT_QPA_PLATFORM=offscreen timeout 12 quickshell -p "$TEST_XDG_ROOT/qml/shell.qml" 2>&1)" || {
+QML_MODEL_OUTPUT="$(QT_QPA_PLATFORM=offscreen timeout 20 quickshell -p "$TEST_XDG_ROOT/qml/shell.qml" 2>&1)" || {
   echo "$QML_MODEL_OUTPUT"
   exit 1
 }
@@ -72,7 +74,10 @@ echo "=== Model Selection Failure and Synchronization Checks ==="
 cp FlowModelState.qml "$TEST_XDG_ROOT/qml/"
 cp scripts/flowctl "$TEST_XDG_ROOT/qml/scripts/real-flowctl"
 export FLOW_TEST_REAL_FLOWCTL="$TEST_XDG_ROOT/qml/scripts/real-flowctl"
-"$FLOW_TEST_REAL_FLOWCTL" model gemini-3.5-transcribe >/dev/null
+"$FLOW_TEST_REAL_FLOWCTL" model gemini-transcribe-1 >/dev/null
+# Simulate an upgrade from a retired saved cloud choice.
+printf "%s\n" gemini-3.5-transcribe > "$XDG_CONFIG_HOME/omarchy-flow/selected_model.txt"
+chmod 600 "$XDG_CONFIG_HOME/omarchy-flow/selected_model.txt"
 mkdir -m 700 "$TEST_XDG_ROOT/qml/fixtures"
 for mode in fail malformed timeout slow-save write-fails bad-status slow-settings settings-write-fails; do
   cp tests/model_fixture.sh "$TEST_XDG_ROOT/qml/fixtures/$mode"

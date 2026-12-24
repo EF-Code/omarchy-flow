@@ -7,10 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+### Added
+- Discover installed, supported offline speech models from Voxtype, including non-Whisper engines.
+- Use Gemini Transcribe 1 as the sole cloud choice; retired selections require explicit replacement.
+- Refresh installed models from Settings and the model pickers; scroll long model lists.
+
+### Fixed
+- Select local models with an isolated Voxtype config, never inherit global remote or post-processing settings, and fail closed for a missing pinned model.
+- Require explicit reselection for invalid authoritative preferences and hold validated recording descriptors during transcription.
+
+## [0.4.1] - 2026-12-24
+
 ### Added
 - Load every model selector and pill label from one bounded backend catalog, including a QML runtime regression test for malformed catalogs.
 
 ### Fixed
+- Qualify Omarchy Commons theme and style singletons to avoid Qt 6.12 Color type shadowing in the bar menu, dropdown and settings.
 - Resolve both `qs:///` and `file:///` script URLs so newer Quickshell versions can launch Flow controls and synchronize the displayed model.
 - Show fixed, actionable quota, access, model-availability, service, and timeout messages without displaying raw cloud error text.
 - Keep the pill's displayed model unchanged when an overlapping model write is rejected as busy.

@@ -35,7 +35,8 @@ Scope {
           if (!menuState.ready || !settingsState.ready || !failedWrite.ready || !pill.selectedModel) return
           root.check(menuState.selectedModel === "gemini-3.5-transcribe", "saved cloud selection hidden")
           root.check(menuState.displayedModel === "gemini-3.5-transcribe", "cloud model displayed as offline")
-          root.check(menuState.recordingCommand("start")[3] === "gemini-3.5-transcribe", "confirmed start lost model expectation")
+          root.check(menuState.selectionRetired, "retired model not marked")
+          root.check(menuState.recordingCommand("start").length === 0, "retired model permits start")
           root.check(pill.displayedModel === "gemini-3.5-transcribe", "pill masks cloud without catalog")
           root.check(failedCatalog.models.length === 1 && !failedCatalog.ready, "failed-catalog fixture ineffective")
           root.check(!menuState.selectModel("whisper-base.en\nextra"), "invalid model accepted")
@@ -46,24 +47,26 @@ Scope {
           root.stage = 1
         } else if (root.stage === 1) {
           if (!menuState.ready || settingsState.selectedModel !== "whisper-base.en" || pill.selectedModel !== "whisper-base.en") return
-          root.check(menuState.selectedModel === "whisper-base.en", "local save not confirmed")
+          root.check(menuState.selectedModel === "whisper-base.en" && !menuState.selectionRetired, "local save not confirmed")
           root.check(menuState.selectModel("whisper-base.en"), "explicit repeated local choice skipped")
           root.check(!menuState.ready && menuState.saving, "repeated choice did not persist")
           root.stage = 2
         } else if (root.stage === 2) {
           if (!menuState.ready) return
           // The pill's selector uses the same shared state boundary.
-          root.check(settingsState.selectModel("gemini-3.8-flash"), "cloud change rejected")
+          root.check(settingsState.selectModel("gemini-transcribe-1"), "cloud change rejected")
           root.stage = 3
         } else if (root.stage === 3) {
-          if (menuState.selectedModel !== "gemini-3.8-flash" || pill.selectedModel !== "gemini-3.8-flash" || failedWrite.selectedModel !== "gemini-3.8-flash") return
+          if (menuState.selectedModel !== "gemini-transcribe-1" || pill.selectedModel !== "gemini-transcribe-1" || failedWrite.selectedModel !== "gemini-transcribe-1") return
           root.check(failedWrite.selectModel("whisper-base.en"), "write-failure trigger rejected")
           root.check(!failedWrite.ready, "failed write optimistically claims local")
           root.stage = 4
         } else if (root.stage === 4) {
           if (!failedWrite.ready || timedOutCatalog.attempts < 2) return
-          root.check(failedWrite.selectedModel === "gemini-3.8-flash", "failed local write masks saved cloud")
+          root.check(failedWrite.selectedModel === "gemini-transcribe-1", "failed local write masks saved cloud")
           root.check(!malformedCatalog.ready && !timedOutCatalog.ready, "bad catalog marked ready")
+          root.check(menuState.acceptStatus(JSON.stringify({model:"model-unavailable",selection_retired:false,selection_unavailable:true,recording:false,paused:false,recording_model:""})), "unavailable state not recognized")
+          root.check(menuState.selectionUnavailable && menuState.recordingCommand("start").length === 0, "unavailable state permits recording")
           root.check(!menuState.acceptStatus("x".repeat(8193)), "oversized status accepted")
           root.check(!menuState.acceptStatus('{"model":"local<script>","recording":false,"paused":false,"recording_model":""}'), "malformed ID accepted")
           menuState.invalidate()

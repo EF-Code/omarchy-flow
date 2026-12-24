@@ -1,6 +1,6 @@
 import QtQuick
 import Quickshell.Io
-import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Item {
@@ -10,6 +10,9 @@ Item {
   required property string flowctlPath
   property string selectedModel: ""
   property string recordingModel: ""
+  property bool selectionRetired: false
+  property bool selectionUnavailable: false
+  property string selectedProvider: ""
   property string toggleAction: "transcribe"
   property string audioSource: "default"
   property bool copyToClipboard: true
@@ -36,9 +39,9 @@ Item {
   property int settingsRevision: 0
   readonly property bool preferencesSaving: settingsWriteProcess.running || root.settingWriteQueue.length > 0
 
-  readonly property color foreground: Color.popups.text
+  readonly property color foreground: Commons.Color.popups.text
   readonly property color mutedForeground: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.68)
-  readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+  readonly property string fontFamily: root.bar ? root.bar.fontFamily : Commons.Style.font.family
 
   required property var modelOptions
 
@@ -59,11 +62,12 @@ Item {
     { id: "about", title: "About Omarchy Flow", description: "Version, help, and reset options" }
   ]
 
-  implicitWidth: Style.space(410)
+  implicitWidth: Commons.Style.space(410)
   implicitHeight: settingsColumn.implicitHeight
 
   signal closeRequested()
   signal modelRequested(string modelId)
+  signal refreshModelsRequested()
 
   function pageTitle() {
     if (root.settingsPage === "overview") return "Settings"
@@ -477,17 +481,17 @@ Item {
     Column {
       id: settingsColumn
       width: settingsFlickable.width
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       Row {
         width: parent.width
-        spacing: Style.space(8)
+        spacing: Commons.Style.space(8)
 
         Button {
           id: backButton
           text: "‹"
           foreground: root.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           onClicked: root.goBack()
         }
@@ -495,13 +499,13 @@ Item {
         Column {
           width: parent.width - backButton.width - parent.spacing
           anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(1)
+          spacing: Commons.Style.space(1)
 
           Text {
             text: root.pageTitle()
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.subtitle
+            font.pixelSize: Commons.Style.font.subtitle
             font.bold: true
             elide: Text.ElideRight
             textFormat: Text.PlainText
@@ -512,7 +516,7 @@ Item {
             text: root.pageSubtitle()
             color: root.mutedForeground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             elide: Text.ElideRight
             textFormat: Text.PlainText
           }
@@ -540,7 +544,7 @@ Item {
         text: root.notice
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -552,14 +556,14 @@ Item {
 
     Column {
       width: root.width
-      spacing: Style.space(6)
+      spacing: Commons.Style.space(6)
 
       Text {
         width: parent.width
         text: "Everything Flow can configure lives here. Changes are saved for your user account."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -570,32 +574,32 @@ Item {
         BorderSurface {
           required property var modelData
           width: root.width
-          height: Style.space(58)
-          radius: Style.cornerRadius
+          height: Commons.Style.space(58)
+          radius: Commons.Style.cornerRadius
           color: overviewMouse.containsMouse
-            ? Style.hoverFillFor(root.foreground, Color.accent)
+            ? Commons.Style.hoverFillFor(root.foreground, Commons.Color.accent)
             : "transparent"
           borderSpec: overviewMouse.containsMouse
-            ? Border.controlSpec("hover-cursor", root.foreground, Color.accent)
-            : Border.none()
+            ? Commons.Border.controlSpec("hover-cursor", root.foreground, Commons.Color.accent)
+            : Commons.Border.none()
 
           Row {
             anchors.fill: parent
-            anchors.leftMargin: Style.space(10)
-            anchors.rightMargin: Style.space(10)
-            spacing: Style.space(10)
+            anchors.leftMargin: Commons.Style.space(10)
+            anchors.rightMargin: Commons.Style.space(10)
+            spacing: Commons.Style.space(10)
 
             Column {
               width: parent.width - arrow.width - parent.spacing
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(1)
+              spacing: Commons.Style.space(1)
 
               Text {
                 width: parent.width
                 text: modelData.title
                 color: root.foreground
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+                font.pixelSize: Commons.Style.font.body
                 font.bold: true
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
@@ -606,7 +610,7 @@ Item {
                 text: modelData.description
                 color: root.mutedForeground
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                font.pixelSize: Commons.Style.font.caption
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
               }
@@ -617,7 +621,7 @@ Item {
               text: "›"
               color: root.mutedForeground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.subtitle
+              font.pixelSize: Commons.Style.font.subtitle
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
             }
@@ -640,14 +644,14 @@ Item {
 
     Column {
       width: root.width
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       Text {
         width: parent.width
         text: "Choose the model and what a toggle recording should do when you finish speaking."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -656,7 +660,7 @@ Item {
         text: "Default model"
         color: root.foreground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         font.bold: true
         textFormat: Text.PlainText
       }
@@ -664,13 +668,22 @@ Item {
       FlowDropdown {
         width: parent.width
         showLabel: false
-        value: root.selectedModel || "Model unavailable"
+        value: root.selectionRetired ? "Previous cloud model retired" : (root.selectionUnavailable ? "Model unavailable" : root.selectedModel || "Model unavailable")
         options: root.modelOptions
         foreground: root.foreground
-        background: Color.popups.background
-        popupBorder: Color.popups.border
-        accent: Color.accent
+        background: Commons.Color.popups.background
+        popupBorder: Commons.Color.popups.border
+        accent: Commons.Color.accent
         onChanged: root.modelRequested(value)
+      }
+
+      Button {
+        width: parent.width
+        text: "Refresh installed models"
+        foreground: root.foreground
+        accent: Commons.Color.accent
+        bordered: true
+        onClicked: root.refreshModelsRequested()
       }
 
       Text {
@@ -679,7 +692,7 @@ Item {
         text: "Changes apply to the next recording. Current audio uses " + root.recordingModel + "."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -688,7 +701,7 @@ Item {
         text: "Toggle completion"
         color: root.foreground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         font.bold: true
         textFormat: Text.PlainText
       }
@@ -702,9 +715,9 @@ Item {
           { value: "submit", label: "Type text and press Return" }
         ]
         foreground: root.foreground
-        background: Color.popups.background
-        popupBorder: Color.popups.border
-        accent: Color.accent
+        background: Commons.Color.popups.background
+        popupBorder: Commons.Color.popups.border
+        accent: Commons.Color.accent
         onChanged: root.setLocalPreference("toggle_action", value)
       }
 
@@ -714,44 +727,48 @@ Item {
         description: "Keep a sensitive clipboard copy in addition to typing it"
         checked: root.copyToClipboard
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         onClicked: root.setLocalPreference("copy_to_clipboard", !root.copyToClipboard)
       }
 
       BorderSurface {
         width: parent.width
-        implicitHeight: speechInfo.implicitHeight + Style.space(16)
-        radius: Style.cornerRadius
+        implicitHeight: speechInfo.implicitHeight + Commons.Style.space(16)
+        radius: Commons.Style.cornerRadius
         color: "transparent"
-        borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+        borderSpec: Commons.Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
         Column {
           id: speechInfo
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(10)
-          spacing: Style.space(2)
+          anchors.leftMargin: Commons.Style.space(10)
+          anchors.rightMargin: Commons.Style.space(10)
+          spacing: Commons.Style.space(2)
 
           Text {
             text: "Privacy at a glance"
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             font.bold: true
             textFormat: Text.PlainText
           }
 
           Text {
             width: parent.width
-            text: !root.selectedModel ? "Model selection is not confirmed. Choose a model or wait for Flow to reconnect."
-              : root.selectedModel === "whisper-base.en"
-              ? "Whisper stays local. Audio is removed after transcription."
-              : "Cloud models send the recorded WAV to Google. Audio is removed after transcription."
+            text: root.selectionRetired ? "The previous cloud model is retired. Select Gemini Transcribe 1 or an installed local model to resume dictation."
+              : root.selectionUnavailable ? "The saved model could not be validated. Choose a model explicitly."
+              : !root.selectedModel ? "Model selection is not confirmed. Choose a model or wait for Flow to reconnect."
+              : root.selectedProvider === "local"
+              ? "The selected local model stays on your device. Audio is removed after transcription."
+              : root.selectedProvider === "gemini"
+              ? "The selected cloud model sends the recorded WAV to Google. Audio is removed locally after transcription."
+              : "Model provider is not confirmed. Refresh installed models before recording."
             color: root.mutedForeground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
           }
@@ -765,29 +782,29 @@ Item {
 
     Column {
       width: root.width
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       BorderSurface {
         width: parent.width
-        implicitHeight: shortcutStatus.implicitHeight + Style.space(16)
-        radius: Style.cornerRadius
+        implicitHeight: shortcutStatus.implicitHeight + Commons.Style.space(16)
+        radius: Commons.Style.cornerRadius
         color: "transparent"
-        borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+        borderSpec: Commons.Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
         Column {
           id: shortcutStatus
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(10)
-          spacing: Style.space(2)
+          anchors.leftMargin: Commons.Style.space(10)
+          anchors.rightMargin: Commons.Style.space(10)
+          spacing: Commons.Style.space(2)
 
           Text {
             text: root.hotkeysInstalled ? "Flow shortcuts are active" : "Flow shortcuts are not installed"
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             font.bold: true
             textFormat: Text.PlainText
           }
@@ -797,7 +814,7 @@ Item {
             text: "Enter Hyprland syntax such as SUPER + ALT + V. Leave a field empty to disable that shortcut."
             color: root.mutedForeground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
           }
@@ -810,23 +827,23 @@ Item {
         BorderSurface {
           required property var modelData
           width: root.width
-          implicitHeight: shortcutLabel.implicitHeight + Style.space(16)
-          radius: Style.cornerRadius
+          implicitHeight: shortcutLabel.implicitHeight + Commons.Style.space(16)
+          radius: Commons.Style.cornerRadius
           color: "transparent"
-          borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+          borderSpec: Commons.Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
           Row {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            anchors.leftMargin: Style.space(10)
-            anchors.rightMargin: Style.space(10)
-            spacing: Style.space(8)
+            anchors.leftMargin: Commons.Style.space(10)
+            anchors.rightMargin: Commons.Style.space(10)
+            spacing: Commons.Style.space(8)
 
             Column {
               id: shortcutLabel
               width: parent.width - shortcutField.width - parent.spacing
-              spacing: Style.space(1)
+              spacing: Commons.Style.space(1)
               anchors.verticalCenter: parent.verticalCenter
 
               Text {
@@ -834,7 +851,7 @@ Item {
                 text: modelData.title
                 color: root.foreground
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.bodySmall
+                font.pixelSize: Commons.Style.font.bodySmall
                 font.bold: true
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
@@ -845,7 +862,7 @@ Item {
                 text: modelData.description
                 color: root.mutedForeground
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                font.pixelSize: Commons.Style.font.caption
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
               }
@@ -853,11 +870,11 @@ Item {
 
             TextField {
               id: shortcutField
-              width: Style.space(190)
+              width: Commons.Style.space(190)
               text: root.hotkeyValue(modelData.id)
               placeholderText: "Disabled"
               foreground: root.foreground
-              accent: Color.accent
+              accent: Commons.Color.accent
               font.family: root.fontFamily
               onEditingFinished: root.updateHotkey(modelData.id, text)
             }
@@ -867,14 +884,14 @@ Item {
 
       Column {
         width: parent.width
-        spacing: Style.space(3)
+        spacing: Commons.Style.space(3)
         visible: root.hotkeyConflicts.length > 0
 
         Text {
           text: "Existing bindings on these keys"
           color: root.foreground
           font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
+          font.pixelSize: Commons.Style.font.caption
           font.bold: true
           textFormat: Text.PlainText
         }
@@ -888,7 +905,7 @@ Item {
             text: "• " + modelData.shortcut + " · " + modelData.description
             color: root.mutedForeground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
             elide: Text.ElideRight
@@ -900,7 +917,7 @@ Item {
         width: parent.width
         text: "Apply shortcuts"
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         bordered: true
         enabled: !hotkeyApplyProcess.running
         onClicked: root.applyHotkeys()
@@ -911,7 +928,7 @@ Item {
         width: parent.width
         text: "Remove installed shortcuts"
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         bordered: true
         enabled: !hotkeyRemoveProcess.running
         onClicked: root.removeHotkeys()
@@ -919,13 +936,13 @@ Item {
 
       Row {
         width: parent.width
-        spacing: Style.space(6)
+        spacing: Commons.Style.space(6)
 
         Button {
           width: (parent.width - parent.spacing) / 2
           text: "Use recommended"
           foreground: root.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           onClicked: root.resetHotkeyDraft()
         }
@@ -934,7 +951,7 @@ Item {
           width: (parent.width - parent.spacing) / 2
           text: "Show all shortcuts"
           foreground: root.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           onClicked: root.openKeybindings()
         }
@@ -945,7 +962,7 @@ Item {
         text: "Applying creates a managed block in your Hyprland bindings and leaves the rest of your configuration intact."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -957,14 +974,14 @@ Item {
 
     Column {
       width: root.width
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       Text {
         width: parent.width
         text: "Select the PipeWire/PulseAudio source Flow should record from."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -973,7 +990,7 @@ Item {
         text: "Input source"
         color: root.foreground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         font.bold: true
         textFormat: Text.PlainText
       }
@@ -984,9 +1001,9 @@ Item {
         value: root.audioSource
         options: root.audioOptions
         foreground: root.foreground
-        background: Color.popups.background
-        popupBorder: Color.popups.border
-        accent: Color.accent
+        background: Commons.Color.popups.background
+        popupBorder: Commons.Color.popups.border
+        accent: Commons.Color.accent
         onChanged: root.setLocalPreference("audio_source", value)
       }
 
@@ -994,7 +1011,7 @@ Item {
         width: parent.width
         text: "Refresh input list"
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         bordered: true
         enabled: !audioSourcesProcess.running
         onClicked: root.loadAudioSources()
@@ -1002,25 +1019,25 @@ Item {
 
       BorderSurface {
         width: parent.width
-        implicitHeight: audioPrivacy.implicitHeight + Style.space(16)
-        radius: Style.cornerRadius
+        implicitHeight: audioPrivacy.implicitHeight + Commons.Style.space(16)
+        radius: Commons.Style.cornerRadius
         color: "transparent"
-        borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+        borderSpec: Commons.Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
         Column {
           id: audioPrivacy
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(10)
-          spacing: Style.space(3)
+          anchors.leftMargin: Commons.Style.space(10)
+          anchors.rightMargin: Commons.Style.space(10)
+          spacing: Commons.Style.space(3)
 
           Text {
             text: "How audio is handled"
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             font.bold: true
             textFormat: Text.PlainText
           }
@@ -1030,7 +1047,7 @@ Item {
             text: "Whisper transcribes locally. Gemini models upload the temporary WAV only for transcription. Flow deletes the recording when the operation ends."
             color: root.mutedForeground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
           }
@@ -1044,14 +1061,14 @@ Item {
 
     Column {
       width: root.width
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       Text {
         width: parent.width
         text: "Tune the floating status pill without changing the bar icon."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -1062,7 +1079,7 @@ Item {
         description: "Display the floating listening and transcription pill"
         checked: root.hudEnabled
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         onClicked: root.setLocalPreference("hud_enabled", !root.hudEnabled)
       }
 
@@ -1070,7 +1087,7 @@ Item {
         text: "HUD position"
         color: root.foreground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         font.bold: true
         textFormat: Text.PlainText
       }
@@ -1084,9 +1101,9 @@ Item {
           { value: "top", label: "Top center" }
         ]
         foreground: root.foreground
-        background: Color.popups.background
-        popupBorder: Color.popups.border
-        accent: Color.accent
+        background: Commons.Color.popups.background
+        popupBorder: Commons.Color.popups.border
+        accent: Commons.Color.accent
         onChanged: root.setLocalPreference("hud_position", value)
       }
 
@@ -1096,31 +1113,31 @@ Item {
         description: "Show the five-bar activity animation while listening"
         checked: root.waveformEnabled
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         onClicked: root.setLocalPreference("waveform_enabled", !root.waveformEnabled)
       }
 
       BorderSurface {
         width: parent.width
-        implicitHeight: hudInfo.implicitHeight + Style.space(16)
-        radius: Style.cornerRadius
+        implicitHeight: hudInfo.implicitHeight + Commons.Style.space(16)
+        radius: Commons.Style.cornerRadius
         color: "transparent"
-        borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+        borderSpec: Commons.Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
         Column {
           id: hudInfo
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(10)
-          spacing: Style.space(2)
+          anchors.leftMargin: Commons.Style.space(10)
+          anchors.rightMargin: Commons.Style.space(10)
+          spacing: Commons.Style.space(2)
 
           Text {
             text: "Theme adaptive"
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            font.pixelSize: Commons.Style.font.body
             font.bold: true
             textFormat: Text.PlainText
           }
@@ -1130,7 +1147,7 @@ Item {
             text: "The pill and bar mark inherit Omarchy colors and typography from your current theme."
             color: root.mutedForeground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
           }
@@ -1144,21 +1161,21 @@ Item {
 
     Column {
       width: root.width
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       Text {
         width: parent.width
         text: "Flow checks the tools needed by the selected model and the current audio input."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
 
       Column {
         width: parent.width
-        spacing: Style.space(4)
+        spacing: Commons.Style.space(4)
 
         Repeater {
           model: root.diagnosticChecks
@@ -1166,23 +1183,23 @@ Item {
           BorderSurface {
             required property var modelData
             width: parent.width
-            height: Style.space(42)
-            radius: Style.cornerRadius
+            height: Commons.Style.space(42)
+            radius: Commons.Style.cornerRadius
             color: "transparent"
-            borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+            borderSpec: Commons.Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
             Row {
               anchors.fill: parent
-              anchors.leftMargin: Style.space(10)
-              anchors.rightMargin: Style.space(10)
-              spacing: Style.space(8)
+              anchors.leftMargin: Commons.Style.space(10)
+              anchors.rightMargin: Commons.Style.space(10)
+              spacing: Commons.Style.space(8)
 
               Text {
                 id: statusMark
                 text: modelData.ok ? "✓" : "!"
-                color: modelData.ok ? root.foreground : Color.accent
+                color: modelData.ok ? root.foreground : Commons.Color.accent
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+                font.pixelSize: Commons.Style.font.body
                 font.bold: true
                 anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
@@ -1191,14 +1208,14 @@ Item {
               Column {
                 width: parent.width - statusMark.width - parent.spacing
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(1)
+                spacing: Commons.Style.space(1)
 
                 Text {
                   width: parent.width
                   text: modelData.label
                   color: root.foreground
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: Commons.Style.font.bodySmall
                   elide: Text.ElideRight
                   textFormat: Text.PlainText
                 }
@@ -1208,7 +1225,7 @@ Item {
                   text: modelData.detail
                   color: root.mutedForeground
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  font.pixelSize: Commons.Style.font.caption
                   elide: Text.ElideRight
                   textFormat: Text.PlainText
                 }
@@ -1225,19 +1242,19 @@ Item {
         text: "Running checks…"
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         textFormat: Text.PlainText
       }
 
       Row {
         width: parent.width
-        spacing: Style.space(6)
+        spacing: Commons.Style.space(6)
 
         Button {
           width: (parent.width - parent.spacing) / 2
           text: "Run checks"
           foreground: root.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           enabled: !doctorProcess.running
           onClicked: root.runDiagnostics()
@@ -1247,7 +1264,7 @@ Item {
           width: (parent.width - parent.spacing) / 2
           text: "Test microphone"
           foreground: root.foreground
-          accent: Color.accent
+          accent: Commons.Color.accent
           bordered: true
           enabled: !audioTestProcess.running
           onClicked: root.runAudioTest()
@@ -1260,7 +1277,7 @@ Item {
         text: root.audioTestResult
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }
@@ -1272,29 +1289,29 @@ Item {
 
     Column {
       width: root.width
-      spacing: Style.space(8)
+      spacing: Commons.Style.space(8)
 
       BorderSurface {
         width: parent.width
-        implicitHeight: aboutInfo.implicitHeight + Style.space(16)
-        radius: Style.cornerRadius
+        implicitHeight: aboutInfo.implicitHeight + Commons.Style.space(16)
+        radius: Commons.Style.cornerRadius
         color: "transparent"
-        borderSpec: Border.controlSpec("normal", root.foreground, Color.accent)
+        borderSpec: Commons.Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
         Column {
           id: aboutInfo
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          anchors.leftMargin: Style.space(10)
-          anchors.rightMargin: Style.space(10)
-          spacing: Style.space(3)
+          anchors.leftMargin: Commons.Style.space(10)
+          anchors.rightMargin: Commons.Style.space(10)
+          spacing: Commons.Style.space(3)
 
           Text {
-            text: "Omarchy Flow 0.4.0"
+            text: "Omarchy Flow 0.5.0"
             color: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.subtitle
+            font.pixelSize: Commons.Style.font.subtitle
             font.bold: true
             textFormat: Text.PlainText
           }
@@ -1304,7 +1321,7 @@ Item {
             text: "Voice dictation with local Whisper and Gemini transcription, designed for Omarchy."
             color: root.mutedForeground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Commons.Style.font.caption
             wrapMode: Text.WordWrap
             textFormat: Text.PlainText
           }
@@ -1315,7 +1332,7 @@ Item {
         width: parent.width
         text: "Open project page"
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         bordered: true
         enabled: !projectProcess.running
         onClicked: root.openProject()
@@ -1325,7 +1342,7 @@ Item {
         width: parent.width
         text: "Reset Flow preferences"
         foreground: root.foreground
-        accent: Color.accent
+        accent: Commons.Color.accent
         bordered: true
         enabled: !resetProcess.running && !root.preferencesSaving
         onClicked: root.resetPreferences()
@@ -1336,7 +1353,7 @@ Item {
         text: "Resetting restores defaults for behavior, audio, HUD, and Flow shortcuts. It does not delete your API key or recordings from other applications."
         color: root.mutedForeground
         font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         wrapMode: Text.WordWrap
         textFormat: Text.PlainText
       }

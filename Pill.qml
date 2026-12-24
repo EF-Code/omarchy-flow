@@ -11,6 +11,7 @@ Item {
     property string stateMode: "listening" // "listening", "paused", "transcribing", "status", "done"
     property string statusText: ""
     property bool dropdownOpen: false
+    onDropdownOpenChanged: if (dropdownOpen) modelCatalog.refresh()
     readonly property string selectedModel: modelState.ready ? modelState.selectedModel : ""
     readonly property string displayedModel: modelState.displayedModel
     property bool hudEnabled: true
@@ -280,65 +281,82 @@ Item {
                         textFormat: Text.PlainText
                     }
 
-                    Repeater {
-                        model: modelCatalog.models
-
-                        Rectangle {
+                    Flickable {
+                        width: menuCol.width
+                        height: Math.min(modelList.implicitHeight, 231)
+                        contentWidth: width
+                        contentHeight: modelList.implicitHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        clip: true
+                        Column {
+                            id: modelList
                             width: menuCol.width
-                            height: 36
-                            radius: 10
-                            color: root.selectedModel === modelData.id ? "#35FFFFFF" : (itemMouse.containsMouse ? "#1EFFFFFF" : "transparent")
-                            border.color: root.selectedModel === modelData.id ? "#50FFFFFF" : "transparent"
-                            border.width: 1
+                            spacing: 3
+                            Repeater {
+                                model: modelCatalog.models
 
-                            Row {
-                                anchors.fill: parent
-                                anchors.leftMargin: 10
-                                anchors.rightMargin: 10
-                                spacing: 8
+                                Rectangle {
+                                    width: modelList.width
+                                    height: 36
+                                    radius: 10
+                                    color: root.selectedModel === modelData.id ? "#35FFFFFF" : (itemMouse.containsMouse ? "#1EFFFFFF" : "transparent")
+                                    border.color: root.selectedModel === modelData.id ? "#50FFFFFF" : "transparent"
+                                    border.width: 1
 
-                                Column {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 1
+                                    Row {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        spacing: 8
 
+                                        Column {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            spacing: 1
+
+                                            Text {
+                                                width: 150
+                                                elide: Text.ElideRight
+                                                text: modelData.title
+                                                font.pixelSize: 11
+                                                font.weight: root.selectedModel === modelData.id ? Font.DemiBold : Font.Normal
+                                                color: root.selectedModel === modelData.id ? "#FFFFFF" : "#F1F5F9"
+                                                textFormat: Text.PlainText
+                                            }
+                                            Text {
+                                                width: 150
+                                                elide: Text.ElideRight
+                                                text: modelData.desc
+                                                font.pixelSize: 9
+                                                color: "#CBD5E1"
+                                                textFormat: Text.PlainText
+                                            }
+                                        }
+                                    }
+
+                                    // Active Check indicator
                                     Text {
-                                        text: modelData.title
-                                        font.pixelSize: 11
-                                        font.weight: root.selectedModel === modelData.id ? Font.DemiBold : Font.Normal
-                                        color: root.selectedModel === modelData.id ? "#FFFFFF" : "#F1F5F9"
+                                        visible: root.selectedModel === modelData.id
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 12
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "✓"
+                                        font.pixelSize: 12
+                                        font.bold: true
+                                        color: "#FFFFFF"
                                         textFormat: Text.PlainText
                                     }
-                                    Text {
-                                        text: modelData.desc
-                                        font.pixelSize: 9
-                                        color: "#CBD5E1"
-                                        textFormat: Text.PlainText
+
+                                    MouseArea {
+                                        id: itemMouse
+                                        enabled: !modelState.saving
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            modelState.selectModel(modelData.id)
+                                            root.dropdownOpen = false
+                                        }
                                     }
-                                }
-                            }
-
-                            // Active Check indicator
-                            Text {
-                                visible: root.selectedModel === modelData.id
-                                anchors.right: parent.right
-                                anchors.rightMargin: 12
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "✓"
-                                font.pixelSize: 12
-                                font.bold: true
-                                color: "#FFFFFF"
-                                textFormat: Text.PlainText
-                            }
-
-                            MouseArea {
-                                id: itemMouse
-                                enabled: !modelState.saving
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    modelState.selectModel(modelData.id)
-                                    root.dropdownOpen = false
                                 }
                             }
                         }
@@ -499,7 +517,7 @@ Item {
                                     if (root.stateMode === "transcribing") return "Transcribing..."
                                     var modelId = root.displayedModel
                                     var selected = modelCatalog.find(modelId)
-                                    return selected ? selected.shortName : (modelId || "Model unavailable")
+                                    return selected ? selected.shortName : (modelState.selectionRetired ? "Choose a new model" : modelId ? "Model details unavailable" : "Model unavailable")
                                 }
                                 font.pixelSize: 11
                                 font.weight: Font.DemiBold

@@ -4,11 +4,13 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import time
 import unittest
 import warnings
@@ -110,6 +112,14 @@ class TestFlowBackend(unittest.TestCase):
         backend.LEGACY_PID_FILE = str(self.legacy_runtime / "gemini_dictation.pid")
         backend.LEGACY_STATE_FILE = str(self.legacy_runtime / "gemini_dictation.state")
 
+        # Other recording/state tests do not require a real ASR model.
+        self.real_discovery = backend._discover_local_models
+        self.default_inventory = {
+            backend.LOCAL_MODEL_ID: {"engine": "whisper", "model": "base.en", "architecture": None}
+        }
+        self.discovery_patcher = patch.object(backend, "_discover_local_models", return_value=self.default_inventory)
+        self.discovery = self.discovery_patcher.start()
+        self.addCleanup(self.discovery_patcher.stop)
         self.child_env = os.environ.copy()
         self.child_env.update(
             {
@@ -126,16 +136,11 @@ class TestFlowBackend(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_supported_models_list(self):
-        model_ids = [model["id"] for model in backend.SUPPORTED_MODELS]
-        self.assertEqual(len(model_ids), 3)
         self.assertEqual(
-            model_ids,
-            [
-                "whisper-base.en",
-                "gemini-3.5-transcribe",
-                "gemini-3.8-flash",
-            ],
+            [model["id"] for model in backend.SUPPORTED_MODELS],
+            ["whisper-base.en", "gemini-transcribe-1"],
         )
+        self.assertEqual(backend.DEFAULT_MODEL_ID, "whisper-base.en")
 
     def test_virtualenv_package_discovery_preserves_priority_order(self):
         original_path = list(sys.path)
@@ -163,15 +168,15 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_get_and_set_selected_model(self):
         self.assertEqual(backend.get_selected_model(), "whisper-base.en")
-        self.assertTrue(backend.set_selected_model("gemini-3.5-transcribe"))
-        self.assertEqual(backend.get_selected_model(), "gemini-3.5-transcribe")
-        self.assertEqual(Path(backend.MODEL_FILE).read_text().strip(), "gemini-3.5-transcribe")
-        self.assertEqual(Path(backend.LEGACY_MODEL_FILE).read_text().strip(), "gemini-3.5-transcribe")
+        self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
+        self.assertEqual(backend.get_selected_model(), "gemini-transcribe-1")
+        self.assertEqual(Path(backend.MODEL_FILE).read_text().strip(), "gemini-transcribe-1")
+        self.assertEqual(Path(backend.LEGACY_MODEL_FILE).read_text().strip(), "gemini-transcribe-1")
         self.assertEqual(file_mode(backend.MODEL_FILE), 0o600)
 
     def test_private_read_accepts_directory_link_count_one(self):
         path = Path(backend.MODEL_FILE)
-        path.write_text("gemini-3.5-transcribe\n")
+        path.write_text("gemini-transcribe-1\n")
         os.chmod(path, 0o600)
         real_fstat = backend.os.fstat
         calls = 0
@@ -190,16 +195,23 @@ class TestFlowBackend(unittest.TestCase):
         with patch.object(backend.os, "fstat", side_effect=btrfs_like_fstat):
             self.assertEqual(
                 backend._read_owned_text(str(path)),
-                "gemini-3.5-transcribe\n",
+                "gemini-transcribe-1\n",
             )
 
-    def test_invalid_model_is_rejected_and_falls_back(self):
+    def test_invalid_authoritative_model_requires_explicit_choice(self):
         self.assertFalse(backend.set_selected_model("not-a-real-model"))
-        Path(backend.MODEL_FILE).write_text("not-a-real-model\n")
-        os.chmod(backend.MODEL_FILE, 0o600)
-        self.assertEqual(backend.get_selected_model(), "whisper-base.en")
-        Path(backend.LEGACY_MODEL_FILE).write_text("removed-model\n")
-        os.chmod(backend.LEGACY_MODEL_FILE, 0o600)
+        backend._write_private_text(backend.LEGACY_MODEL_FILE, "gemini-transcribe-1\n")
+        # Genuine absence permits migration from the previous version.
+        self.assertEqual(backend.get_selected_model(), "gemini-transcribe-1")
+        backend._write_private_text(backend.MODEL_FILE, "not-a-real-model\n")
+        self.assertEqual(backend.get_selected_model(), backend.UNAVAILABLE_MODEL_ID)
+        self.assertTrue(backend.get_current_state()["selection_unavailable"])
+        with patch.object(backend, "_create_exclusive_capture_target") as capture, patch.object(backend, "pill_ipc") as ipc:
+            self.assertFalse(backend.start_recording())
+        capture.assert_not_called()
+        ipc.assert_any_call("setStatus", "Choose a model")
+        self.assertTrue(backend.set_selected_model("whisper-base.en"))
+        self.assertFalse(backend.get_current_state()["selection_unavailable"])
         self.assertEqual(backend.get_selected_model(), "whisper-base.en")
 
     def test_settings_defaults_and_persistence(self):
@@ -246,7 +258,7 @@ class TestFlowBackend(unittest.TestCase):
         ])
 
     def test_cloud_diagnostics_require_google_sdk(self):
-        self.assertTrue(backend.set_selected_model("gemini-3.5-transcribe"))
+        self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
         with patch.object(backend.shutil, "which", return_value="/usr/bin/tool"), patch.object(
             backend.importlib.util, "find_spec", return_value=None
         ), patch.object(backend, "get_gemini_api_key", return_value="configured-key"), patch.object(
@@ -259,32 +271,19 @@ class TestFlowBackend(unittest.TestCase):
         self.assertFalse(report["ok"])
 
     def test_local_diagnostics_require_downloaded_voxtype_model(self):
-        model_list = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="Installed Whisper Models\n\n  tiny.en (75 MB)\n"
-        )
-        with patch.object(backend.shutil, "which", return_value="/usr/bin/tool"), patch.object(
-            backend, "_run_captured", return_value=model_list
-        ), patch.object(
+        self.discovery.return_value = {}
+        with patch.object(backend, "_trusted_executable", return_value="/usr/bin/tool"), patch.object(
             backend, "list_audio_sources", return_value=[{"id": "default", "name": "System default"}]
         ):
             report = backend.diagnostics()
-
-        model_check = next(check for check in report["checks"] if check["id"] == "voxtype-model")
-        self.assertFalse(model_check["ok"])
-        self.assertIn("base.en", model_check["detail"])
-        self.assertFalse(report["ok"])
-
-        model_list.stdout += "  base.en (141 MB) - Good balance\n"
-        with patch.object(backend.shutil, "which", return_value="/usr/bin/tool"), patch.object(
-            backend, "_run_captured", return_value=model_list
-        ), patch.object(
-            backend, "list_audio_sources", return_value=[{"id": "default", "name": "System default"}]
-        ):
+            model_check = next(check for check in report["checks"] if check["id"] == "voxtype-model")
+            self.assertFalse(model_check["ok"])
+            self.assertIn("base.en", model_check["detail"])
+            self.assertFalse(report["ok"])
+            self.discovery.return_value = self.default_inventory
             report = backend.diagnostics()
-
-        model_check = next(check for check in report["checks"] if check["id"] == "voxtype-model")
-        self.assertTrue(model_check["ok"])
-        self.assertTrue(report["ok"])
+            self.assertTrue(next(c for c in report["checks"] if c["id"] == "voxtype-model")["ok"])
+            self.assertTrue(report["ok"])
 
     def test_toggle_uses_saved_completion_action(self):
         self.assertTrue(backend.set_setting("toggle_action", "submit"))
@@ -385,7 +384,7 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_get_current_state(self):
         state = backend.get_current_state()
-        self.assertEqual(set(state), {"recording", "paused", "model", "recording_model"})
+        self.assertEqual(set(state), {"recording", "paused", "model", "recording_model", "selection_retired", "selection_unavailable"})
         self.assertEqual(state["recording_model"], "")
         self.assertFalse(state["recording"])
         self.assertFalse(state["paused"])
@@ -400,22 +399,22 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_runtime_model_is_pinned_across_pause_updates(self):
         backend.update_runtime_state(
-            "recording", paused=False, pid=12345, model="gemini-3.5-transcribe"
+            "recording", paused=False, pid=12345, model="gemini-transcribe-1"
         )
-        with patch.object(backend, "get_selected_model", return_value="gemini-3.8-flash"):
+        with patch.object(backend, "get_selected_model", return_value="whisper-base.en"):
             backend.update_runtime_state("paused", paused=True, pid=12345)
         data = json.loads(Path(backend.STATE_FILE).read_text())
-        self.assertEqual(data["model"], "gemini-3.5-transcribe")
+        self.assertEqual(data["model"], "gemini-transcribe-1")
 
     def test_status_reports_active_cloud_model_separately_from_next_local_choice(self):
         backend.update_runtime_state(
-            "recording", paused=False, pid=4242, model="gemini-3.5-transcribe"
+            "recording", paused=False, pid=4242, model="gemini-transcribe-1"
         )
         self.assertTrue(backend.set_selected_model("whisper-base.en"))
         with patch.object(backend, "is_recording", return_value=True):
             state = backend.get_current_state()
         self.assertEqual(state["model"], "whisper-base.en")
-        self.assertEqual(state["recording_model"], "gemini-3.5-transcribe")
+        self.assertEqual(state["recording_model"], "gemini-transcribe-1")
 
     def test_legacy_pid_marker_failure_does_not_block_recording_state(self):
         original_write = backend._write_private_text
@@ -499,6 +498,7 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_stop_without_recorder_cleans_orphaned_audio(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"orphaned audio")
+        Path(backend.TEMP_AUDIO).chmod(0o600)
         with patch.object(backend, "pill_ipc"):
             self.assertFalse(backend.stop_recording())
         self.assertFalse(Path(backend.TEMP_AUDIO).exists())
@@ -506,7 +506,7 @@ class TestFlowBackend(unittest.TestCase):
     def test_flowctl_uses_isolated_xdg_state_and_validates_arguments(self):
         flowctl = REPO_ROOT / "scripts" / "flowctl"
         set_result = subprocess.run(
-            [str(flowctl), "model", "gemini-3.8-flash"],
+            [str(flowctl), "model", "gemini-transcribe-1"],
             env=self.child_env,
             capture_output=True,
             text=True,
@@ -519,7 +519,7 @@ class TestFlowBackend(unittest.TestCase):
             text=True,
         )
         self.assertEqual(get_result.returncode, 0, get_result.stderr)
-        self.assertEqual(get_result.stdout.strip(), "gemini-3.8-flash")
+        self.assertEqual(get_result.stdout.strip(), "gemini-transcribe-1")
 
         invalid = subprocess.run(
             [str(flowctl), "model", "unsupported", "extra"],
@@ -554,21 +554,136 @@ class TestFlowBackend(unittest.TestCase):
         self.assertEqual(backend._extract_voxtype_text(output), "Hello, world.")
 
     def test_local_transcription_checks_exit_code(self):
-        success = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="Transcription completed in 0.1s\nHello"
-        )
-        with patch.object(backend, "_run_captured", return_value=success) as run:
+        recorded = []
+        def capture(command, **kwargs):
+            config_path = Path(command[2])
+            configuration = tomllib.loads(config_path.read_text())
+            self.assertEqual(file_mode(config_path), 0o600)
+            self.assertEqual(file_mode(config_path.parent), 0o700)
+            self.assertEqual(configuration["engine"], "whisper")
+            self.assertEqual(configuration["whisper"]["model"], "base.en")
+            self.assertEqual(configuration["whisper"]["mode"], "local")
+            self.assertEqual(command[3:], ["--engine", "whisper", "transcribe", "recording.wav"])
+            self.assertLessEqual(kwargs["timeout"], backend.TRANSCRIBE_DEADLINE_SECONDS)
+            recorded.append(config_path)
+            return subprocess.CompletedProcess(args=[], returncode=0, stdout="Transcription completed in 0.1s\nHello")
+        with patch.object(backend, "_run_captured", side_effect=capture):
             self.assertEqual(backend._transcribe_local("recording.wav"), "Hello")
-        self.assertEqual(
-            run.call_args.args[0],
-            ["voxtype", "--model", "base.en", "transcribe", "recording.wav"],
-        )
-        self.assertEqual(run.call_args.kwargs["timeout"], 120)
-
+        self.assertFalse(recorded[0].exists())
         failure = subprocess.CompletedProcess(args=[], returncode=1, stdout="")
         with patch.object(backend, "_run_captured", return_value=failure):
             with self.assertRaises(RuntimeError):
                 backend._transcribe_local("recording.wav")
+
+    def test_voxtype_inventory_preserves_exact_local_identity(self):
+        engines = [
+            {"name": "whisper", "compiled": True, "location": "local"},
+            {"name": "moonshine", "compiled": True, "location": "local"},
+            {"name": "gguf", "compiled": True, "location": "local"},
+            {"name": "parakeet", "compiled": False, "location": "local"},
+            {"name": "cohere", "compiled": True, "location": "cloud"},
+            {"name": "soniox", "compiled": True, "location": "cloud"},
+        ]
+        inventory = {"engines": {
+            "whisper": {"models": [{"name": "base.en", "installed": True},
+                                   {"name": "large-v3", "installed": False},
+                                   {"name": "tiny", "installed": True, "corrupt": True},
+                                   {"name": "../path", "installed": True}]},
+            "moonshine": {"models": [{"name": "base", "installed": True}]},
+            "gguf": {"models": [{"name": "Qwen3-ASR-0.6B-Q8_0.gguf", "installed": True,
+                                  "architecture": "qwen3_asr"},
+                                {"name": "new.gguf", "installed": True, "architecture": "unknown"}]},
+            "parakeet": {"models": [{"name": "model", "installed": True}]},
+            "cohere": {"models": [{"name": "model", "installed": True}]},
+            "soniox": {"models": [{"name": "model", "installed": True}]},
+        }}
+        result = backend._parse_voxtype_inventory(engines, inventory)
+        self.assertEqual(set(result), {
+            backend.LOCAL_MODEL_ID, backend._local_model_id("moonshine", "base"),
+            backend._local_model_id("gguf", "Qwen3-ASR-0.6B-Q8_0.gguf"),
+        })
+        for model_id, row in result.items():
+            self.assertEqual(backend._local_model_parts(model_id), (row["engine"], row["model"]))
+        self.assertIsNone(backend._local_model_id("whisper", "../path"))
+        self.assertIsNone(backend._local_model_id("remote", "base"))
+        self.assertNotEqual(backend._local_model_id("gguf", "A.gguf"), backend._local_model_id("gguf", "a.gguf"))
+        self.assertEqual(backend._parse_voxtype_inventory(None, inventory), {})
+
+    def test_discovery_uses_private_read_only_config(self):
+        configs = []
+        def capture(command, **kwargs):
+            config = Path(command[2])
+            configs.append(config)
+            parsed = tomllib.loads(config.read_text())
+            self.assertEqual(parsed["whisper"]["mode"], "local")
+            self.assertNotIn("output", parsed)
+            self.assertEqual(file_mode(config), 0o600)
+            self.assertLessEqual(kwargs["max_output_bytes"], backend.MODEL_DISCOVERY_OUTPUT_BYTES)
+            if command[-2:] == ["engines", "--json"]:
+                data = [{"name": "whisper", "compiled": True}]
+            elif command[-2:] == ["models", "--json"]:
+                data = {"engines": {"whisper": {"models": [{"name": "base.en", "installed": True}]}}}
+            else:
+                self.fail("Unexpected discovery command")
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data))
+        with patch.object(backend, "_run_captured", side_effect=capture):
+            self.assertEqual(self.real_discovery(), self.default_inventory)
+        self.assertEqual(len(configs), 2)
+        self.assertTrue(all(not f.exists() for f in configs))
+
+    def test_dynamic_model_selection_and_missing_model_fail_closed(self):
+        model_id = backend._local_model_id("moonshine", "tiny")
+        self.assertFalse(backend.set_selected_model(model_id))
+        self.discovery.return_value = {
+            **self.default_inventory, model_id: {"engine": "moonshine", "model": "tiny", "architecture": None}
+        }
+        self.assertTrue(backend.set_selected_model(model_id))
+        self.assertEqual(backend.get_selected_model(), model_id)
+        self.discovery.return_value = {}
+        self.assertEqual(backend.get_selected_model(), model_id)
+        missing = next(m for m in backend.model_catalog() if m["id"] == model_id)
+        self.assertIn("Not detected", missing["desc"])
+        with patch.object(backend, "_create_exclusive_capture_target") as capture, patch.object(backend, "pill_ipc"):
+            self.assertFalse(backend.start_recording(expected_model=model_id))
+        capture.assert_not_called()
+        with patch.object(backend, "_transcribe_cloud") as cloud:
+            with self.assertRaises(backend.LocalModelUnavailableError):
+                backend._transcribe_audio("audio.wav", model_id)
+        cloud.assert_not_called()
+
+    def test_catalog_bounded_and_selected_model_retained(self):
+        inv = dict(self.default_inventory)
+        for n in range(70):
+            name = f"model-{n:02d}"
+            mid = backend._local_model_id("moonshine", name)
+            inv[mid] = {"engine": "moonshine", "model": name, "architecture": None}
+        self.discovery.return_value = inv
+        picked = backend._local_model_id("moonshine", "model-69")
+        self.assertTrue(backend.set_selected_model(picked))
+        catalog = backend.model_catalog()
+        self.assertEqual(len(catalog), backend.MAX_CATALOG_MODELS)
+        self.assertTrue(any(m["id"] == picked for m in catalog))
+        self.assertLess(len(json.dumps(catalog).encode()), backend.MAX_QML_OUTPUT_BYTES)
+
+    def test_local_transcript_does_not_inject_diagnostics(self):
+        self.assertEqual(backend._extract_voxtype_text(
+            'Loading audio file: "test.wav"\nAudio format: 16000 Hz\n'
+            'Processing 16000 samples (1.00s)...\n\nHello.\n'), "Hello.")
+        self.assertEqual(backend._extract_voxtype_text(
+            'Processing 16000 samples (1.00s)...\nNo speech detected, skipping transcription.\n'), "")
+        self.assertEqual(backend._extract_voxtype_text("Unexpected backend diagnostic"), "")
+
+    def test_new_dedicated_model_is_opt_in_verbatim_inline(self):
+        with patch("google.genai.Client") as client_type:
+            client = client_type.return_value
+            client.interactions.create.return_value = SimpleNamespace(output_text="Exact words")
+            self.assertEqual(backend._cloud_transcription_operation(b"RIFF test", "gemini-transcribe-1", "fixture"), "Exact words")
+            call = client.interactions.create.call_args.kwargs
+            self.assertEqual(call["model"], "gemini-transcribe-1")
+            self.assertEqual(call["generation_config"], {"transcription_config": {"mode": {"type": "verbatim"}}})
+            self.assertFalse(call["store"])
+            client.files.upload.assert_not_called()
+            client.models.generate_content.assert_not_called()
 
     def test_dedicated_cloud_transcription_uses_inline_audio(self):
         interaction = SimpleNamespace(output_text="  Cloud result  ")
@@ -580,7 +695,7 @@ class TestFlowBackend(unittest.TestCase):
                 client = client_type.return_value
                 client.interactions.create.return_value = interaction
                 result = backend._cloud_transcription_operation(
-                    b"RIFF test", "gemini-3.5-transcribe", "api-key-123456789"
+                    b"RIFF test", "gemini-transcribe-1", "api-key-123456789"
                 )
 
         self.assertEqual(result, "Cloud result")
@@ -595,7 +710,7 @@ class TestFlowBackend(unittest.TestCase):
         client.files.upload.assert_not_called()
         client.files.delete.assert_not_called()
         call = client.interactions.create.call_args
-        self.assertEqual(call.kwargs["model"], "gemini-3.5-transcribe")
+        self.assertEqual(call.kwargs["model"], "gemini-transcribe-1")
         self.assertEqual(
             call.kwargs["input"],
             [{"type": "audio", "data": "UklGRiB0ZXN0", "mime_type": "audio/wav"}],
@@ -603,35 +718,63 @@ class TestFlowBackend(unittest.TestCase):
         self.assertFalse(call.kwargs["store"])
         self.assertEqual(
             call.kwargs["generation_config"]["transcription_config"]["mode"],
-            "smart",
+            {"type": "verbatim"},
         )
 
-    def test_content_cloud_models_use_supported_thinking_levels(self):
-        response = SimpleNamespace(text="Flash result")
-        for model, level in [
-            ("gemini-3.8-flash", "LOW"),
-        ]:
-            with patch("google.genai.Client") as client_type:
-                client = client_type.return_value
-                client.models.generate_content.return_value = response
-                result = backend._cloud_transcription_operation(
-                    b"RIFF test", model, "api-key-123456789"
-                )
+    def test_retired_cloud_selection_is_preserved_but_never_used(self):
+        for model in sorted(backend.RETIRED_CLOUD_MODELS):
+            with self.subTest(model=model):
+                # Previous app versions could write a now-retired model.
+                backend._write_private_text(backend.MODEL_FILE, model + "\n")
+                backend._write_private_text(backend.LEGACY_MODEL_FILE, "gemini-transcribe-1\n")
+                self.assertEqual(backend.get_selected_model(), model)
+                state = backend.get_current_state()
+                self.assertTrue(state["selection_retired"])
+                self.assertFalse(backend.set_selected_model(model))
+                self.assertEqual(Path(backend.MODEL_FILE).read_text().strip(), model)
+                self.assertEqual([m["id"] for m in backend.model_catalog() if m["provider"] == "gemini"], ["gemini-transcribe-1"])
+                with patch.object(backend, "_create_exclusive_capture_target") as capture, patch.object(backend, "pill_ipc") as ipc:
+                    self.assertFalse(backend.start_recording())
+                    self.assertFalse(backend.start_recording(expected_model=model))
+                capture.assert_not_called()
+                ipc.assert_any_call("setStatus", "Choose a new model")
+                with patch.object(backend, "_transcribe_cloud") as cloud, patch.object(backend, "_transcribe_local") as local:
+                    with self.assertRaises(ValueError):
+                        backend._transcribe_audio("audio.wav", model)
+                cloud.assert_not_called()
+                local.assert_not_called()
+                with patch("google.genai.Client") as client, patch.object(backend, "get_gemini_api_key") as key:
+                    with self.assertRaises(ValueError):
+                        backend._cloud_transcription_operation(b"fixture", model, "fixture")
+                    with self.assertRaises(ValueError):
+                        backend._transcribe_cloud("audio.wav", model)
+                client.assert_not_called()
+                key.assert_not_called()
 
-            self.assertEqual(result, "Flash result")
-            call = client.models.generate_content.call_args
-            self.assertEqual(call.kwargs["model"], model)
-            self.assertEqual(call.kwargs["config"].thinking_config.thinking_level.value, level)
-            self.assertTrue(call.kwargs["config"].automatic_function_calling.disable)
+        self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
+        self.assertFalse(backend.get_current_state()["selection_retired"])
+        self.assertEqual(Path(backend.MODEL_FILE).read_text().strip(), "gemini-transcribe-1")
 
-    def test_cloud_models_persist_and_dispatch_without_changing_local_default(self):
+    def test_recording_pinned_to_retired_model_never_uses_new_selection(self):
+        Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
+        backend.update_runtime_state("recording", paused=False, pid=4242, model="gemini-3.8-flash")
+        self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
+        with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
+            backend, "_transcribe_audio"
+        ) as transcribe, patch.object(backend, "pill_ipc") as ipc:
+            self.assertFalse(backend._stop_recording(pids=[4242]))
+        transcribe.assert_not_called()
+        ipc.assert_any_call("setStatus", "Recording model retired")
+
+    def test_cloud_model_persists_and_dispatches_without_changing_local_default(self):
         self.assertEqual(backend.get_selected_model(), backend.LOCAL_MODEL_ID)
-        for model in ("gemini-3.5-transcribe", "gemini-3.8-flash"):
-            self.assertTrue(backend.set_selected_model(model))
-            self.assertEqual(backend.get_current_state()["model"], model)
-            with patch.object(backend, "_transcribe_cloud", return_value="hello") as cloud:
-                self.assertEqual(backend._transcribe_audio("audio.wav", model), "hello")
-            cloud.assert_called_once_with("audio.wav", model)
+        model = "gemini-transcribe-1"
+        self.assertTrue(backend.set_selected_model(model))
+        self.assertEqual(backend.get_current_state()["model"], model)
+        with patch.object(backend, "_transcribe_cloud", return_value="hello") as cloud:
+            self.assertEqual(backend._transcribe_audio("audio.wav", model), "hello")
+        cloud.assert_called_once_with("audio.wav", model, capture_fd=None)
 
     def test_cloud_errors_reach_the_pill_as_fixed_actionable_messages(self):
         for code, status in [
@@ -642,6 +785,8 @@ class TestFlowBackend(unittest.TestCase):
             (None, "Transcription Error"),
         ]:
             Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+            Path(backend.TEMP_AUDIO).chmod(0o600)
+            backend.update_runtime_state("recording", paused=False, pid=4242, model="gemini-transcribe-1")
             with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
                 backend, "_transcribe_audio", side_effect=backend.CloudTranscriptionError(code)
             ), patch.object(backend, "pill_ipc") as ipc, patch.object(backend, "_inject_text") as inject:
@@ -656,7 +801,7 @@ class TestFlowBackend(unittest.TestCase):
         with patch.object(backend, "_cloud_transcription_operation", side_effect=ServiceError("sensitive-service-error")):
             connection = SimpleNamespace(send_bytes=lambda data: messages.append(data), close=lambda: None)
             messages = []
-            backend._cloud_transcription_worker(connection, b"audio", "gemini-3.8-flash", "key")
+            backend._cloud_transcription_worker(connection, b"audio", "gemini-transcribe-1", "key")
         payload = json.loads(messages[0])
         self.assertEqual(payload["code"], 429)
         self.assertNotIn("sensitive-service-error", messages[0].decode())
@@ -667,7 +812,7 @@ class TestFlowBackend(unittest.TestCase):
                 messages = []
                 connection = SimpleNamespace(send_bytes=messages.append, close=lambda: None)
                 with patch.object(backend, "_cloud_transcription_operation", return_value=text):
-                    backend._cloud_transcription_worker(connection, b"audio", "gemini-3.8-flash", "key")
+                    backend._cloud_transcription_worker(connection, b"audio", "gemini-transcribe-1", "key")
                 self.assertEqual(json.loads(messages[0])["text"], text)
 
     def test_model_dispatch_rejects_unknown_model(self):
@@ -678,11 +823,12 @@ class TestFlowBackend(unittest.TestCase):
         audio = Path(backend.TEMP_AUDIO)
         with audio.open("wb") as handle:
             handle.truncate(backend.MAX_AUDIO_BYTES + 1)
+            os.fchmod(handle.fileno(), 0o600)
         with patch.object(
             backend, "get_gemini_api_key", return_value="api-key-123456789"
         ), patch("google.genai.Client") as client_type:
             with self.assertRaisesRegex(ValueError, "byte limit"):
-                backend._transcribe_cloud(str(audio), "gemini-3.5-transcribe")
+                backend._transcribe_cloud(str(audio), "gemini-transcribe-1")
         client_type.return_value.files.upload.assert_not_called()
 
     def test_captured_output_limit_stops_the_producer(self):
@@ -788,6 +934,7 @@ class TestFlowBackend(unittest.TestCase):
     def test_cloud_deadline_kills_blocked_worker(self):
         audio = Path(backend.TEMP_AUDIO)
         audio.write_bytes(b"R" * 1200)
+        audio.chmod(0o600)
         pid_file = Path(self.temp_dir.name) / "cloud-worker.pid"
 
         def blocked_worker(connection, audio_bytes, model_choice, api_key):
@@ -799,7 +946,7 @@ class TestFlowBackend(unittest.TestCase):
         ), patch.object(backend, "_cloud_transcription_worker", blocked_worker):
             started = time.monotonic()
             with self.assertRaisesRegex(TimeoutError, "deadline"):
-                backend._transcribe_cloud(str(audio), "gemini-3.5-transcribe")
+                backend._transcribe_cloud(str(audio), "gemini-transcribe-1")
             self.assertLess(time.monotonic() - started, 1.5)
 
         worker_pid = int(pid_file.read_text())
@@ -808,6 +955,7 @@ class TestFlowBackend(unittest.TestCase):
     def test_cloud_timeout_after_upload_attempts_bounded_cleanup(self):
         audio = Path(backend.TEMP_AUDIO)
         audio.write_bytes(b"R" * 1200)
+        audio.chmod(0o600)
         cleanup_marker = Path(self.temp_dir.name) / "cleanup-name"
 
         def uploaded_then_blocked(connection, audio_bytes, model_choice, api_key):
@@ -825,13 +973,14 @@ class TestFlowBackend(unittest.TestCase):
             backend, "_cloud_transcription_worker", uploaded_then_blocked
         ), patch.object(backend, "_cloud_delete_worker", record_cleanup):
             with self.assertRaisesRegex(TimeoutError, "deadline"):
-                backend._transcribe_cloud(str(audio), "gemini-3.5-transcribe")
+                backend._transcribe_cloud(str(audio), "gemini-transcribe-1")
 
         self.assertEqual(cleanup_marker.read_text(), "uploaded-audio")
 
     def test_cloud_deadline_includes_key_lookup(self):
         audio = Path(backend.TEMP_AUDIO)
         audio.write_bytes(b"R" * 1200)
+        audio.chmod(0o600)
 
         def slow_key_lookup(deadline=None):
             time.sleep(0.15)
@@ -842,12 +991,13 @@ class TestFlowBackend(unittest.TestCase):
         ):
             started = time.monotonic()
             with self.assertRaisesRegex(TimeoutError, "deadline"):
-                backend._transcribe_cloud(str(audio), "gemini-3.5-transcribe")
+                backend._transcribe_cloud(str(audio), "gemini-transcribe-1")
             self.assertLess(time.monotonic() - started, 0.3)
 
     def test_cloud_cleanup_failure_is_retried_by_parent(self):
         audio = Path(backend.TEMP_AUDIO)
         audio.write_bytes(b"R" * 1200)
+        audio.chmod(0o600)
         cleanup_marker = Path(self.temp_dir.name) / "cleanup-retry"
 
         def completed_with_cleanup_needed(connection, audio_bytes, model_choice, api_key):
@@ -866,14 +1016,16 @@ class TestFlowBackend(unittest.TestCase):
             backend, "_cloud_transcription_worker", completed_with_cleanup_needed
         ), patch.object(backend, "_cloud_delete_worker", record_cleanup):
             self.assertEqual(
-                backend._transcribe_cloud(str(audio), "gemini-3.5-transcribe"), "hello"
+                backend._transcribe_cloud(str(audio), "gemini-transcribe-1"), "hello"
             )
         self.assertEqual(cleanup_marker.read_text(), "uploaded-audio")
 
     def test_transcribing_status_does_not_expose_model_name(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
+        backend.update_runtime_state("recording", paused=False, pid=4242, model="gemini-transcribe-1")
         with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
-            backend, "get_selected_model", return_value="gemini-3.5-transcribe"
+            backend, "get_selected_model", return_value="gemini-transcribe-1"
         ), patch.object(backend, "_transcribe_audio", return_value="hello"), patch.object(
             backend, "_inject_text", return_value=True
         ), patch.object(backend, "pill_ipc") as ipc:
@@ -881,12 +1033,14 @@ class TestFlowBackend(unittest.TestCase):
 
         ipc.assert_any_call("setTranscribing", "Transcribing...")
         self.assertFalse(
-            any("gemini-3.5-transcribe" in str(call.args) for call in ipc.call_args_list)
+            any("gemini-transcribe-1" in str(call.args) for call in ipc.call_args_list)
         )
 
     def test_stop_rejects_oversized_audio_before_any_transcriber(self):
         with Path(backend.TEMP_AUDIO).open("wb") as handle:
             handle.truncate(backend.MAX_AUDIO_BYTES + 1)
+            os.fchmod(handle.fileno(), 0o600)
+        backend.update_runtime_state("recording", paused=False, pid=4242, model="whisper-base.en")
         with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
             backend, "_transcribe_audio"
         ) as transcribe, patch.object(backend, "pill_ipc") as ipc:
@@ -894,8 +1048,20 @@ class TestFlowBackend(unittest.TestCase):
         transcribe.assert_not_called()
         ipc.assert_any_call("setStatus", "Audio too long")
 
+    def test_unpinned_recording_does_not_fall_back_to_cloud(self):
+        Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
+        self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
+        with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
+            backend, "_transcribe_audio"
+        ) as transcribe, patch.object(backend, "pill_ipc") as ipc:
+            self.assertFalse(backend._stop_recording(pids=[4242]))
+        transcribe.assert_not_called()
+        ipc.assert_any_call("setStatus", "Recording model unavailable")
+
     def test_stop_transcribes_audio_after_capped_recorder_exits(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
         backend.update_runtime_state("recording", paused=False, pid=4242)
         with patch.object(backend, "_process_alive", return_value=False), patch.object(
             backend, "_transcribe_audio", return_value="completed text"
@@ -903,15 +1069,16 @@ class TestFlowBackend(unittest.TestCase):
             backend, "_inject_text", return_value=True
         ), patch.object(backend, "pill_ipc"):
             self.assertTrue(backend._stop_recording())
-        transcribe.assert_called_once_with(backend.TEMP_AUDIO, backend.DEFAULT_MODEL_ID)
+        transcribe.assert_called_once_with(backend.TEMP_AUDIO, backend.DEFAULT_MODEL_ID, capture_fd=unittest.mock.ANY)
         self.assertFalse(Path(backend.TEMP_AUDIO).exists())
 
     def test_stop_uses_model_pinned_when_recording_started(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
         backend.update_runtime_state(
-            "recording", paused=False, pid=4242, model="gemini-3.5-transcribe"
+            "recording", paused=False, pid=4242, model="gemini-transcribe-1"
         )
-        with patch.object(backend, "get_selected_model", return_value="gemini-3.8-flash"), patch.object(
+        with patch.object(backend, "get_selected_model", return_value="gemini-transcribe-1"), patch.object(
             backend, "_terminate_recorder", return_value=True
         ), patch.object(
             backend, "_transcribe_audio", return_value="pinned text"
@@ -919,7 +1086,7 @@ class TestFlowBackend(unittest.TestCase):
             backend, "_inject_text", return_value=True
         ), patch.object(backend, "pill_ipc"):
             self.assertTrue(backend._stop_recording(pids=[4242]))
-        transcribe.assert_called_once_with(backend.TEMP_AUDIO, "gemini-3.5-transcribe")
+        transcribe.assert_called_once_with(backend.TEMP_AUDIO, "gemini-transcribe-1", capture_fd=unittest.mock.ANY)
 
     def test_stop_resolves_exclusive_capture_before_clearing_state(self):
         target, _capture_dir, capture_fd = backend._create_exclusive_capture_target()
@@ -939,11 +1106,48 @@ class TestFlowBackend(unittest.TestCase):
             backend, "_inject_text", return_value=True
         ), patch.object(backend, "pill_ipc"):
             self.assertTrue(backend._stop_recording(pids=[4242]))
-        transcribe.assert_called_once_with(target, "whisper-base.en")
+        transcribe.assert_called_once_with(target, "whisper-base.en", capture_fd=unittest.mock.ANY)
+        self.assertFalse(Path(target).exists())
+
+    def test_invalid_authoritative_capture_does_not_use_legacy_audio(self):
+        Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
+        missing_target = str(Path(backend.RUNTIME_DIR) / "missing" / "audio.wav")
+        backend.update_runtime_state("recording", paused=False, pid=4242,
+                                     model="whisper-base.en", audio_path=missing_target)
+        with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
+            backend, "_transcribe_audio"
+        ) as transcribe, patch.object(backend, "pill_ipc") as ipc:
+            self.assertFalse(backend._stop_recording(pids=[4242]))
+        transcribe.assert_not_called()
+        ipc.assert_any_call("setStatus", "Audio unavailable")
+
+    def test_normal_capture_descriptor_held_until_transcription_returns(self):
+        target, _directory, fd = backend._create_exclusive_capture_target()
+        data = b"R" * 1200
+        os.write(fd, data)
+        os.close(fd)
+        backend.update_runtime_state("recording", paused=False, pid=4242,
+                                     model="whisper-base.en", audio_path=target)
+        opened = []
+        def consume(path, model, capture_fd=None):
+            self.assertEqual(path, target)
+            self.assertEqual(model, "whisper-base.en")
+            self.assertEqual(os.read(capture_fd, len(data)), data)
+            opened.append(capture_fd)
+            return "fixture"
+        with patch.object(backend, "_terminate_recorder", return_value=True), patch.object(
+            backend, "_transcribe_audio", side_effect=consume
+        ), patch.object(backend, "_inject_text", return_value=True), patch.object(backend, "pill_ipc"):
+            self.assertTrue(backend._stop_recording(pids=[4242]))
+        self.assertEqual(len(opened), 1)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
         self.assertFalse(Path(target).exists())
 
     def test_status_poll_preserves_completed_capped_recording(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
         backend.update_runtime_state("recording", paused=False, pid=4242)
         with patch.object(backend, "_process_alive", return_value=False):
             self.assertFalse(backend.is_recording())
@@ -1017,7 +1221,7 @@ class TestFlowBackend(unittest.TestCase):
         self.assertEqual(data["start_ticks"], 1234)
 
     def test_stale_ui_model_cannot_start_cloud_capture(self):
-        self.assertTrue(backend.set_selected_model("gemini-3.5-transcribe"))
+        self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
         with patch.object(backend, "_create_exclusive_capture_target") as capture, patch.object(
             backend, "pill_ipc"
         ) as ipc:
@@ -1033,7 +1237,7 @@ class TestFlowBackend(unittest.TestCase):
         process = SimpleNamespace(pid=4242, returncode=None, poll=lambda: None)
 
         def spawn(*_args, **_kwargs):
-            self.assertTrue(backend.set_selected_model("gemini-3.5-transcribe"))
+            self.assertTrue(backend.set_selected_model("gemini-transcribe-1"))
             return process
 
         with patch.object(backend, "pill_ipc"), patch.object(
@@ -1041,7 +1245,7 @@ class TestFlowBackend(unittest.TestCase):
         ), patch.object(backend.time, "sleep"), patch("subprocess.Popen", side_effect=spawn):
             self.assertTrue(backend.start_recording(expected_model="whisper-base.en"))
         self.assertEqual(backend._load_runtime_state()["model"], "whisper-base.en")
-        self.assertEqual(backend.get_selected_model(), "gemini-3.5-transcribe")
+        self.assertEqual(backend.get_selected_model(), "gemini-transcribe-1")
 
     def test_toggle_with_stale_expected_model_still_stops_active_recording(self):
         with patch.object(backend, "_active_recording_pids", return_value=[4242]), patch.object(
@@ -1103,6 +1307,7 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_status_poll_during_restart_does_not_delete_new_pid_markers(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
         backend.update_runtime_state("recording", pid=111, start_ticks=1)
         process = SimpleNamespace(pid=4242, returncode=None, poll=lambda: None)
         write_markers = backend._write_pid_markers
@@ -1142,6 +1347,7 @@ class TestFlowBackend(unittest.TestCase):
 
     def test_failed_recorder_shutdown_preserves_capture_for_retry(self):
         Path(backend.TEMP_AUDIO).write_bytes(b"R" * 1200)
+        Path(backend.TEMP_AUDIO).chmod(0o600)
         backend.update_runtime_state("recording", pid=4242)
         for action in (backend._stop_recording, backend._cancel_recording):
             with patch.object(backend, "_active_recording_pids", return_value=[4242]), patch.object(
@@ -1169,7 +1375,7 @@ class TestFlowBackend(unittest.TestCase):
         os.close(capture_fd)
         backend.update_runtime_state(
             "recording", pid=4242, paused=False, audio_path=target,
-            model="gemini-3.5-transcribe",
+            model="gemini-transcribe-1",
         )
         backend.set_selected_model("whisper-base.en")
         with patch.object(backend, "_active_recording_pids", return_value=[4242]), patch.object(
@@ -1182,7 +1388,7 @@ class TestFlowBackend(unittest.TestCase):
                 self.assertTrue(action())
                 state = backend._load_runtime_state()
                 self.assertIs(state["paused"], paused)
-                self.assertEqual(state["model"], "gemini-3.5-transcribe")
+                self.assertEqual(state["model"], "gemini-transcribe-1")
                 self.assertEqual(state["audio_path"], target)
         self.assertEqual([call.args for call in kill.call_args_list], [
             (4242, backend.signal.SIGSTOP), (4242, backend.signal.SIGCONT),
@@ -1229,7 +1435,7 @@ class TestFlowBackend(unittest.TestCase):
             self.assertIn('modelState.ready ? modelState.selectedModel : ""', source)
         self.assertNotIn('if (root.selectedModel === modelId)', bar)
         self.assertNotIn('root.value = v', (REPO_ROOT / "FlowDropdown.qml").read_text())
-        self.assertIn('if (menuOpen) root.refreshStatus()', bar)
+        self.assertIn("root.refreshStatus(); modelCatalog.refresh()", bar)
         self.assertIn("property var actionQueue", service)
         self.assertIn('return "queued"', service)
         self.assertIn('command: [root.flowctlPath, "qml", "migrate-hotkeys"]', service)
@@ -1242,7 +1448,7 @@ class TestFlowBackend(unittest.TestCase):
             self.assertIn('FlowPaths.localPath(Qt.resolvedUrl("scripts/flowctl"))', source)
         for source in [bar, pill, settings]:
             # Selectors read the catalog rather than maintaining separate IDs.
-            self.assertNotIn("gemini-3.8-flash", source)
+            self.assertNotIn("gemini-transcribe-1", source)
             self.assertNotIn("gemini-3.7-flash", source)
         self.assertIn("model: modelCatalog.models", pill)
         self.assertIn("modelOptions: modelCatalog.dropdownOptions", bar)
@@ -1297,16 +1503,26 @@ class TestFlowBackend(unittest.TestCase):
             "status": 2,
         })
 
+    def test_qml_commons_singletons_are_qualified(self):
+        """Qt 6.12 introduces QtQuick.Color, shadowing Omarchy's Color."""
+        for path in sorted(REPO_ROOT.glob("*.qml")):
+            source = path.read_text()
+            if re.search(r"^import qs\.Commons\b", source, re.MULTILINE):
+                self.assertRegex(source, r"(?m)^import qs\.Commons as Commons$",
+                                 msg=path.name)
+                self.assertNotRegex(source, r"(?<![.\w])(?:Color|Border|Style)\.",
+                                    msg=path.name)
+
     def test_release_version_is_synchronised(self):
         manifest = json.loads((REPO_ROOT / "manifest.json").read_text())
         settings = (REPO_ROOT / "SettingsView.qml").read_text()
         changelog = (REPO_ROOT / "CHANGELOG.md").read_text()
         security = (REPO_ROOT / "SECURITY.md").read_text()
 
-        self.assertEqual(manifest["version"], "0.4.0")
-        self.assertIn("Omarchy Flow 0.4.0", settings)
-        self.assertIn("## [0.4.0] - 2026-08-30", changelog)
-        self.assertIn("| 0.4.x", security)
+        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertIn("Omarchy Flow 0.5.0", settings)
+        self.assertIn("## [0.5.0] - 2026-12-24", changelog)
+        self.assertIn("| 0.5.x", security)
 
 
 if __name__ == "__main__":

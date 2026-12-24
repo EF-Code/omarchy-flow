@@ -119,16 +119,203 @@ LEGACY_STATE_FILE = os.path.join(LEGACY_RUNTIME_DIR, "gemini_dictation.state")
 
 LOCAL_MODEL_ID = "whisper-base.en"
 LOCAL_VOXTYPE_MODEL = "base.en"
+# Only documented compiled offline speech-to-text engines. Cloud, remote
+# Whisper and custom executables are never discovered.
+LOCAL_ENGINES = {
+    "whisper": "Whisper", "parakeet": "Parakeet", "cohere": "Cohere",
+    "moonshine": "Moonshine", "sensevoice": "SenseVoice", "paraformer": "Paraformer",
+    "dolphin": "Dolphin", "omnilingual": "Omnilingual", "openvino": "OpenVINO Whisper",
+    "gguf": "GGUF ASR",
+}
+LOCAL_GGUF_ARCHITECTURES = frozenset({
+    "qwen3_asr", "moonshine", "moonshine_streaming", "gigaam", "parakeet", "sensevoice",
+})
+LOCAL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,57}\Z")
+MODEL_ID_RE = re.compile(r"[a-z0-9][a-z0-9.-]{0,127}\Z")
+MAX_CATALOG_MODELS = 32
+MODEL_DISCOVERY_TIMEOUT = 2
+MODEL_DISCOVERY_OUTPUT_BYTES = 128 * 1024
 
+# Keep exactly one supported cloud route. Retired IDs remain readable only
+# to make a previous selection explicit until the user chooses a replacement.
+RETIRED_CLOUD_MODELS = frozenset({
+    "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-transcribe",
+})
+CLOUD_MODEL_ID = "gemini-transcribe-1"
+UNAVAILABLE_MODEL_ID = "model-unavailable"
 SUPPORTED_MODELS = [
-    {"id": LOCAL_MODEL_ID, "name": "Local Whisper (base.en)", "title": "Local Whisper", "shortName": "Whisper", "desc": "base.en · Offline", "provider": "local"},
-    {"id": "gemini-3.5-transcribe", "name": "Gemini 3.5 Transcribe", "title": "Gemini 3.5 Transcribe", "shortName": "3.5 Transcribe", "desc": "Cloud · Dedicated transcription", "provider": "gemini"},
-    {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "title": "Gemini 3.8 Flash", "shortName": "3.8 Flash", "desc": "Cloud · Speech understanding", "provider": "gemini", "thinking_level": "low"},
+    {"id": LOCAL_MODEL_ID, "name": "Local Whisper (base.en)", "title": "Local Whisper", "shortName": "Whisper base.en", "desc": "base.en · Offline", "provider": "local"},
+    {"id": "gemini-transcribe-1", "name": "Gemini Transcribe 1", "title": "Gemini Transcribe 1", "shortName": "Transcribe 1", "desc": "Cloud · Verbatim transcription", "provider": "gemini"},
 ]
-
-DEFAULT_MODEL_ID = SUPPORTED_MODELS[0]["id"]
+DEFAULT_MODEL_ID = LOCAL_MODEL_ID
 SUPPORTED_MODEL_IDS = frozenset(model["id"] for model in SUPPORTED_MODELS)
-MODELS_BY_ID = {model["id"]: model for model in SUPPORTED_MODELS}
+
+
+def _local_model_id(engine, name):
+    if engine not in LOCAL_ENGINES or not isinstance(name, str) or not LOCAL_NAME_RE.fullmatch(name):
+        return None
+    if engine == "whisper" and name == LOCAL_VOXTYPE_MODEL:
+        return LOCAL_MODEL_ID
+    # Catalog filenames are case sensitive, including GGUF. Use reversible
+    # lowercase base32, not lossy normalization or an arbitrary model path.
+    encoded = base64.b32encode(name.encode("ascii")).decode("ascii").rstrip("=").lower()
+    model_id = f"voxtype-{engine}.{encoded}"
+    return model_id if MODEL_ID_RE.fullmatch(model_id) else None
+
+
+def _local_model_parts(model_id):
+    if model_id == LOCAL_MODEL_ID:
+        return "whisper", LOCAL_VOXTYPE_MODEL
+    if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+        return None
+    match = re.fullmatch(r"voxtype-([a-z]+)\.([a-z2-7]+)", model_id)
+    if not match or match[1] not in LOCAL_ENGINES:
+        return None
+    try:
+        token = match[2].upper()
+        name = base64.b32decode(token + "=" * (-len(token) % 8)).decode("ascii")
+    except (ValueError, UnicodeError):
+        return None
+    return (match[1], name) if _local_model_id(match[1], name) == model_id else None
+
+
+def _valid_model_id(model_id):
+    return isinstance(model_id, str) and (
+        model_id in SUPPORTED_MODEL_IDS or _local_model_parts(model_id) is not None
+    )
+
+
+def _stored_model_id(model_id):
+    return _valid_model_id(model_id) or (
+        isinstance(model_id, str) and model_id in RETIRED_CLOUD_MODELS
+    )
+
+
+@contextlib.contextmanager
+def _private_voxtype_config(engine="whisper", name=LOCAL_VOXTYPE_MODEL, architecture=None):
+    """Ephemeral private config prevents global remote/CLI Whisper or postprocess
+    commands from receiving audio selected as local within Flow.
+    """
+    if _local_model_id(engine, name) is None:
+        raise ValueError("unsupported local model")
+    if engine == "gguf" and (not isinstance(architecture, str) or architecture not in LOCAL_GGUF_ARCHITECTURES):
+        raise ValueError("unsupported local GGUF architecture")
+    _ensure_private_dir(RUNTIME_DIR)
+    with tempfile.TemporaryDirectory(prefix=".voxtype-", dir=RUNTIME_DIR) as directory:
+        path = os.path.join(directory, "config.toml")
+        config = f'engine = "{engine}"\n[whisper]\nmode = "local"\nbackend = "local"\n'
+        if engine == "whisper":
+            language = "en" if name.endswith(".en") else "auto"
+            config += f'model = "{name}"\nlanguage = "{language}"\n'
+        else:
+            config += f'[{engine}]\nmodel = "{name}"\n'
+            if engine == "gguf":
+                config += f'architecture = "{architecture}"\nstreaming = false\n'
+        # Flow supplies finalized recordings; avoid additional VAD model loads.
+        config += "[vad]\nenabled = false\n"
+        _write_private_text(path, config)
+        yield path
+
+
+def _parse_voxtype_inventory(engines, inventory):
+    """Accept only installed and non-corrupt choices of compiled local engines."""
+    if not isinstance(engines, list) or not isinstance(inventory, dict):
+        return {}
+    groups = inventory.get("engines")
+    if not isinstance(groups, dict):
+        return {}
+    local = {
+        item.get("name") for item in engines if isinstance(item, dict)
+        and isinstance(item.get("name"), str) and item["name"] in LOCAL_ENGINES
+        and item.get("compiled") is True and item.get("location", "local") == "local"
+    }
+    pending = inventory.get("pending_gguf", [])
+    blocked = {
+        item.get("name") for item in pending if isinstance(item, dict)
+        and isinstance(item.get("name"), str) and item.get("runnable") is not True
+    } if isinstance(pending, list) else set()
+    found = {}
+    for engine in sorted(local):
+        group = groups.get(engine, {})
+        entries = group.get("models", []) if isinstance(group, dict) else []
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict) or item.get("installed") is not True:
+                continue
+            if item.get("corrupt", False) is not False or item.get("verified") == "corrupt":
+                continue
+            name = item.get("name")
+            model_id = _local_model_id(engine, name)
+            if not model_id or name in blocked:
+                continue
+            architecture = item.get("architecture")
+            if engine == "gguf" and (not isinstance(architecture, str) or architecture not in LOCAL_GGUF_ARCHITECTURES):
+                continue
+            found[model_id] = {
+                "engine": engine, "model": name,
+                "architecture": architecture if engine == "gguf" else None,
+            }
+    return found
+
+
+def _discover_local_models():
+    """Read the bounded native inventory without download or model execution."""
+    try:
+        with _private_voxtype_config() as config:
+            prefix = ["voxtype", "--config", config]
+            args = {"text": True, "timeout": MODEL_DISCOVERY_TIMEOUT,
+                    "max_output_bytes": MODEL_DISCOVERY_OUTPUT_BYTES}
+            engines = _run_captured(prefix + ["info", "engines", "--json"], **args)
+            if engines.returncode == 0:
+                models = _run_captured(prefix + ["info", "models", "--json"], **args)
+                if models.returncode == 0:
+                    return _parse_voxtype_inventory(json.loads(engines.stdout), json.loads(models.stdout))
+            # Older releases list installed Whisper models explicitly. Keep
+            # only the original base.en route in that compatibility mode.
+            legacy = _run_captured(prefix + ["setup", "model", "--list"], **args)
+            if legacy.returncode == 0 and isinstance(legacy.stdout, str):
+                installed_section = False
+                for line in legacy.stdout.splitlines():
+                    if line.strip() == "Installed Whisper Models":
+                        installed_section = True
+                    elif installed_section and line and not line[0].isspace():
+                        break
+                    elif installed_section and re.match(r"^\s+base\.en(?:\s|$)", line):
+                        return {LOCAL_MODEL_ID: {"engine": "whisper", "model": LOCAL_VOXTYPE_MODEL, "architecture": None}}
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError):
+        pass
+    return {}
+
+
+def model_catalog():
+    installed = _discover_local_models()
+    selected = get_selected_model()
+    base = dict(SUPPORTED_MODELS[0])
+    base["desc"] = "base.en · Offline · " + ("Installed" if LOCAL_MODEL_ID in installed else "Not detected")
+    entries = [base]
+
+    def display(model_id, spec):
+        engine, name = spec["engine"], spec["model"]
+        title = LOCAL_ENGINES[engine]
+        return {"id": model_id, "name": f"{title} ({name})", "title": f"{title} {name}",
+                "shortName": f"{title} {name}"[:32], "desc": "Offline · Installed", "provider": "local"}
+
+    # A previously selected model can disappear; preserve it visibly.
+    if selected != LOCAL_MODEL_ID and _local_model_parts(selected) and selected not in installed:
+        engine, name = _local_model_parts(selected)
+        missing = display(selected, {"engine": engine, "model": name})
+        missing["desc"] = "Offline · Not detected"
+        entries.append(missing)
+    # Retain the selected installed model when the bounded UI list fills up.
+    ordered = sorted(installed, key=lambda x: (x != selected, installed[x]["engine"], installed[x]["model"]))
+    for model_id in ordered:
+        if model_id != LOCAL_MODEL_ID and len(entries) < MAX_CATALOG_MODELS - (len(SUPPORTED_MODELS) - 1):
+            entries.append(display(model_id, installed[model_id]))
+    for model in SUPPORTED_MODELS[1:]:
+        entries.append({k: model[k] for k in ("id", "name", "title", "shortName", "desc", "provider")})
+    return entries
+
 
 # Application-owned resource ceilings. Ten minutes of 16 kHz mono PCM is
 # about 19.2 MB, leaving room for the WAV header inside the byte ceiling.
@@ -1246,39 +1433,21 @@ def diagnostics():
     add_tool("ffmpeg", "Audio recorder", True)
     add_tool("wtype", "Text insertion", True)
     add_tool("wl-copy", "Clipboard integration", False)
-    if selected_model == LOCAL_MODEL_ID:
-        add_tool("voxtype", "Local Whisper", True)
-        model_ready = False
-        model_detail = f"Run voxtype setup model and install {LOCAL_VOXTYPE_MODEL}"
-        try:
-            voxtype_ready = bool(_trusted_executable("voxtype"))
-        except OSError:
-            voxtype_ready = False
-        if voxtype_ready:
-            try:
-                result = _run_captured(
-                    ["voxtype", "setup", "model", "--list"],
-                    text=True,
-                    timeout=5,
-                )
-                installed_models = result.stdout if result.returncode == 0 else ""
-                model_ready = bool(
-                    re.search(
-                        rf"(?m)^\s*{re.escape(LOCAL_VOXTYPE_MODEL)}(?:\s|\()",
-                        installed_models,
-                    )
-                )
-                if model_ready:
-                    model_detail = f"{LOCAL_VOXTYPE_MODEL} installed"
-            except (OSError, subprocess.SubprocessError):
-                pass
+    if _local_model_parts(selected_model):
+        add_tool("voxtype", "Local speech recognition", True)
+        model_ready = selected_model in _discover_local_models()
+        _engine, name = _local_model_parts(selected_model)
         checks.append({
-            "id": "voxtype-model",
-            "label": "Local model",
-            "ok": model_ready,
-            "detail": model_detail,
+            "id": "voxtype-model", "label": "Local model", "ok": model_ready,
+            "detail": f"{name} installed" if model_ready else f"Install {name} with Voxtype",
             "required": True,
         })
+    elif selected_model == UNAVAILABLE_MODEL_ID:
+        checks.append({"id": "model-selection", "label": "Model selection", "ok": False,
+                       "detail": "Saved model unavailable; choose a model", "required": True})
+    elif selected_model in RETIRED_CLOUD_MODELS:
+        checks.append({"id": "model-selection", "label": "Model selection", "ok": False,
+                       "detail": "Previous cloud model retired; choose a new model", "required": True})
     else:
         try:
             sdk_ready = importlib.util.find_spec("google.genai") is not None
@@ -1459,7 +1628,7 @@ def _read_selected_model(path):
     if raw is None:
         return None
     model_id = raw.strip()
-    if model_id in SUPPORTED_MODEL_IDS:
+    if _stored_model_id(model_id):
         return model_id
     if model_id:
         log("Ignoring unsupported model selection")
@@ -1467,15 +1636,26 @@ def _read_selected_model(path):
 
 def get_selected_model():
     for fpath in [MODEL_FILE, LEGACY_MODEL_FILE]:
+        # Only an absent file permits compatibility fallback. A present
+        # invalid or unreadable authoritative file requires explicit choice.
+        try:
+            os.lstat(fpath)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return UNAVAILABLE_MODEL_ID
         model_id = _read_selected_model(fpath)
-        if model_id:
-            return model_id
+        return model_id if model_id else UNAVAILABLE_MODEL_ID
     return DEFAULT_MODEL_ID
+
 
 def set_selected_model(model_id):
     model_id = str(model_id).strip()
-    if model_id not in SUPPORTED_MODEL_IDS:
-        log("Rejected unsupported model selection")
+    if not _valid_model_id(model_id) or (
+        model_id != LOCAL_MODEL_ID and _local_model_parts(model_id)
+        and model_id not in _discover_local_models()
+    ):
+        log("Rejected unsupported or unavailable model selection")
         return False
     try:
         _ensure_private_dir(CONFIG_DIR)
@@ -1921,12 +2101,15 @@ def get_current_state():
     if rec:
         paused = _load_runtime_state().get("paused") is True
     recording_model = _load_runtime_state().get("model") if rec or _completed_recording_available() else ""
-    if recording_model not in SUPPORTED_MODEL_IDS:
+    if not _stored_model_id(recording_model):
         recording_model = ""
+    selected = get_selected_model()
     return {
         "recording": rec,
         "paused": paused,
-        "model": get_selected_model(),
+        "model": selected,
+        "selection_retired": selected in RETIRED_CLOUD_MODELS,
+        "selection_unavailable": selected == UNAVAILABLE_MODEL_ID,
         "recording_model": recording_model,
     }
 
@@ -1996,8 +2179,8 @@ def update_runtime_state(status, paused=False, pid=None, start_ticks=None, audio
             existing_model = _load_runtime_state().get("model")
         except Exception:
             existing_model = None
-        model = existing_model if existing_model in SUPPORTED_MODEL_IDS else get_selected_model()
-    if model not in SUPPORTED_MODEL_IDS:
+        model = existing_model if _stored_model_id(existing_model) else get_selected_model()
+    if not _stored_model_id(model):
         raise ValueError("unsupported runtime model")
     state_data = {
         "status": status,
@@ -2052,10 +2235,19 @@ def _start_recording(expected_model=None):
         return False
 
     model_choice = get_selected_model()
+    if model_choice == UNAVAILABLE_MODEL_ID:
+        pill_ipc("setStatus", "Choose a model")
+        return False
+    if model_choice in RETIRED_CLOUD_MODELS:
+        pill_ipc("setStatus", "Choose a new model")
+        return False
     if expected_model is not None and (
-        expected_model not in SUPPORTED_MODEL_IDS or expected_model != model_choice
+        not _valid_model_id(expected_model) or expected_model != model_choice
     ):
         pill_ipc("setStatus", "Model changed; try again")
+        return False
+    if _local_model_parts(model_choice) and model_choice not in _discover_local_models():
+        pill_ipc("setStatus", "Local model unavailable")
         return False
 
     log("Starting audio recording")
@@ -2306,79 +2498,48 @@ def cancel_recording():
         return locked and _cancel_recording()
 
 
-def _audio_target():
-    # Prefer explicit audio_path from runtime state (exclusive capture)
-    try:
-        state = _load_runtime_state()
-        ap = state.get("audio_path")
-        if ap and _is_within_runtime(ap):
-            # Validate via owned descriptor
-            info = _owned_path(ap)
-            if info is not None:
-                try:
-                    # Open via dir_fd validation
-                    parent = os.path.dirname(ap) or "."
-                    base = os.path.basename(ap)
-                    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-                    try:
-                        # Validate file via dir_fd
-                        fd = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
-                        try:
-                            fi = os.fstat(fd)
-                            if fi.st_uid == os.getuid() and stat.S_ISREG(fi.st_mode) and fi.st_nlink == 1 and fi.st_size > 0:
-                                return ap
-                        finally:
-                            try:
-                                os.close(fd)
-                            except OSError:
-                                pass
-                    finally:
-                        try:
-                            os.close(dir_fd)
-                        except OSError:
-                            pass
-                except OSError:
-                    pass
-    except Exception:
-        pass
-    for path in [TEMP_AUDIO, LEGACY_TEMP_AUDIO]:
-        info = _owned_path(path)
-        if info is None:
-            continue
+def _audio_target(state):
+    """Resolve only a capture tied to this recording generation."""
+    ap = state.get("audio_path")
+    if ap is not None:
+        # Never fall back if a modern recording names an unusable capture.
+        return ap if isinstance(ap, str) and _is_within_runtime(ap) else None
+    # Secure legacy canonical capture only, not an arbitrary recent file.
+    # The caller must independently require a pinned model.
+    if state.get("status") in {"recording", "paused"}:
         try:
-            sz = os.path.getsize(path)
-            if sz > 0:
-                return path
+            os.lstat(TEMP_AUDIO)
+        except FileNotFoundError:
+            return LEGACY_TEMP_AUDIO
         except OSError:
-            pass
-    # Fallback scan for capture dirs
-    try:
-        with os.scandir(RUNTIME_DIR) as it:
-            candidates = []
-            for entry in it:
-                if not (entry.name.startswith(".cap-") or entry.name.startswith(".rec-")):
-                    continue
-                try:
-                    st = os.lstat(entry.path)
-                    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-                        continue
-                    with os.scandir(entry.path) as it2:
-                        for e2 in it2:
-                            if e2.name.endswith(".wav"):
-                                try:
-                                    s2 = os.lstat(e2.path)
-                                    if stat.S_ISREG(s2.st_mode) and s2.st_uid == os.getuid() and s2.st_nlink == 1 and s2.st_size > 0:
-                                        candidates.append((s2.st_mtime, e2.path))
-                                except OSError:
-                                    pass
-                except OSError:
-                    pass
-            if candidates:
-                candidates.sort()
-                return candidates[-1][1]
-    except OSError:
-        pass
+            return None
+        return TEMP_AUDIO
     return None
+
+
+@contextlib.contextmanager
+def _open_audio_capture(path):
+    """Open a single owned capture and hold its descriptor through consumption."""
+    if path is None:
+        raise FileNotFoundError("capture unavailable")
+    dir_fd = None
+    fd = None
+    try:
+        parent = os.path.dirname(path) or "."
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        di = os.fstat(dir_fd)
+        if not stat.S_ISDIR(di.st_mode) or di.st_uid != os.getuid() or di.st_mode & 0o077:
+            raise OSError("capture directory not private")
+        fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise OSError("capture not private")
+        yield fd, info.st_size
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def _completed_recording_available():
@@ -2390,38 +2551,37 @@ def _completed_recording_available():
     try:
         if pid and _process_alive(int(pid)):
             return False
-    except (TypeError, ValueError):
-        return False
-    target = _audio_target()
-    if target is None:
-        return False
-    try:
-        return 1000 <= os.path.getsize(target) <= MAX_AUDIO_BYTES
-    except OSError:
+        with _open_audio_capture(_audio_target(state)) as (_fd, size):
+            return 1000 <= size <= MAX_AUDIO_BYTES
+    except (OSError, TypeError, ValueError):
         return False
 
 
 def _extract_voxtype_text(output):
     clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output or "")
-    parts = re.split(r"Transcription completed in [^\n]+", clean, maxsplit=1)
-    if len(parts) > 1 and parts[-1].strip():
+    if any(line.strip() == "No speech detected, skipping transcription." for line in clean.splitlines()):
+        return ""
+    parts = re.split(r"(?m)^Transcription completed in [^\n]+\n", clean, maxsplit=1)
+    if len(parts) == 2:
         return parts[-1].strip()
-
-    lines = []
-    for line in clean.splitlines():
-        value = line.strip()
-        if not value:
-            continue
-        if re.match(r"^(Loading|Audio format|Processing)\b", value):
-            continue
-        if re.match(r"^(INFO|WARN|ERROR)(?:\s|:|$)", value):
-            continue
-        lines.append(value)
-    return " ".join(lines).strip()
+    # Modern Voxtype transcribe prints diagnostics then a blank separator and
+    # the literal transcript. Unknown or partial output is not a transcript.
+    lines = clean.splitlines()
+    saw_processing = False
+    for index, line in enumerate(lines):
+        if line.startswith("Processing ") and " samples (" in line:
+            saw_processing = True
+        if saw_processing and not line.strip():
+            return "\n".join(lines[index+1:]).strip()
+    return ""
 
 
 class MissingApiKeyError(RuntimeError):
     """Raised when a cloud model is selected without a configured API key."""
+
+
+class LocalModelUnavailableError(RuntimeError):
+    """A pinned local model disappeared or cannot be discovered."""
 
 
 class CloudTranscriptionError(RuntimeError):
@@ -2443,23 +2603,27 @@ class CloudTranscriptionError(RuntimeError):
         super().__init__(self.status)
 
 
-def _transcribe_local(target_audio):
-    result = _run_captured(
-        ["voxtype", "--model", LOCAL_VOXTYPE_MODEL, "transcribe", target_audio],
-        text=True,
-        timeout=120,
-    )
+def _transcribe_local(target_audio, model_choice=LOCAL_MODEL_ID, capture_fd=None):
+    deadline = time.monotonic() + TRANSCRIBE_DEADLINE_SECONDS
+    available = _discover_local_models().get(model_choice)
+    if available is None:
+        raise LocalModelUnavailableError
+    engine, name = available["engine"], available["model"]
+    with _private_voxtype_config(engine, name, available["architecture"]) as config:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("local transcription deadline exceeded")
+        # Exact engine/model config avoids ambiguous model aliases, for
+        # example Moonshine base versus Whisper base.
+        input_path = f"/proc/self/fd/{capture_fd}" if capture_fd is not None else target_audio
+        result = _run_captured(
+            ["voxtype", "--config", config, "--engine", engine, "transcribe", input_path],
+            text=True, timeout=remaining,
+            pass_fds=(capture_fd,) if capture_fd is not None else (),
+        )
     if result.returncode != 0:
-        raise RuntimeError("voxtype returned a non-zero exit code")
-    txt = _extract_voxtype_text(result.stdout)
-    # Strict transcript ceiling
-    if len(txt) > MAX_TRANSCRIPT_CHARS:
-        txt = txt[:MAX_TRANSCRIPT_CHARS]
-    if len(txt.encode("utf-8")) > MAX_TRANSCRIPT_BYTES:
-        # Truncate to byte ceiling
-        b = txt.encode("utf-8")[:MAX_TRANSCRIPT_BYTES]
-        txt = b.decode("utf-8", errors="ignore")
-    return txt
+        raise RuntimeError("local transcription failed")
+    return _bounded_transcript(_extract_voxtype_text(result.stdout))
 
 
 def _bounded_transcript(text):
@@ -2476,8 +2640,7 @@ def _cloud_transcription_operation(
     audio_bytes, model_choice, api_key, on_upload=None, on_cleanup_needed=None
 ):
     """Perform all SDK work inside the caller's cancellable process boundary."""
-    model = MODELS_BY_ID.get(model_choice)
-    if model is None or model["provider"] != "gemini":
+    if model_choice != CLOUD_MODEL_ID:
         raise ValueError("unsupported cloud model selection")
     from google import genai
     from google.genai import types
@@ -2488,33 +2651,18 @@ def _cloud_transcription_operation(
             retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
-    if model_choice == "gemini-3.5-transcribe":
-        # Recordings are capped well below the Interactions API inline limit.
-        # One request avoids File API upload, processing, and delete round trips
-        # for ephemeral dictation audio.
-        interaction = client.interactions.create(
-            model=model_choice,
-            input=[{
-                "type": "audio",
-                "data": base64.b64encode(audio_bytes).decode("ascii"),
-                "mime_type": "audio/wav",
-            }],
-            generation_config={"transcription_config": {"mode": "smart"}},
-            store=False,
-        )
-        return _bounded_transcript(getattr(interaction, "output_text", ""))
-    response = client.models.generate_content(
+    # Recordings remain inline; no File API upload or automatic cloud fallback.
+    interaction = client.interactions.create(
         model=model_choice,
-        contents=[
-            types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav"),
-            "Transcribe this speech accurately. Clean up disfluencies, remove filler words like ums/ahs, format punctuation and capitalization properly. Return ONLY the transcribed text without quotes or explanations.",
-        ],
-        config=types.GenerateContentConfig(
-            thinking_config=types.ThinkingConfig(thinking_level=model["thinking_level"]),
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        ),
+        input=[{
+            "type": "audio",
+            "data": base64.b64encode(audio_bytes).decode("ascii"),
+            "mime_type": "audio/wav",
+        }],
+        generation_config={"transcription_config": {"mode": {"type": "verbatim"}}},
+        store=False,
     )
-    return _bounded_transcript(response.text)
+    return _bounded_transcript(getattr(interaction, "output_text", ""))
 
 
 def _cloud_transcription_worker(connection, audio_bytes, model_choice, api_key):
@@ -2578,7 +2726,9 @@ def _run_cloud_cleanup(context, name, api_key, deadline):
     return cleanup.exitcode == 0
 
 
-def _transcribe_cloud(target_audio, model_choice):
+def _transcribe_cloud(target_audio, model_choice, capture_fd=None):
+    if model_choice != CLOUD_MODEL_ID:
+        raise ValueError("unsupported cloud model selection")
     overall_deadline = time.monotonic() + TRANSCRIBE_DEADLINE_SECONDS
     api_key = get_gemini_api_key(deadline=overall_deadline)
     if not api_key:
@@ -2586,31 +2736,19 @@ def _transcribe_cloud(target_audio, model_choice):
             raise TimeoutError("transcription deadline exceeded")
         raise MissingApiKeyError
 
-    parent = os.path.dirname(target_audio) or "."
-    base = os.path.basename(target_audio)
-    dir_fd = None
-    fd = None
-    try:
-        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-        di = os.fstat(dir_fd)
-        if not stat.S_ISDIR(di.st_mode) or di.st_uid != os.getuid():
-            raise ValueError("audio directory is not private")
-        fd = os.open(base, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-            raise ValueError("audio file is not a private regular file")
+    # The recording path was validated and opened before dispatch. Direct
+    # internal callers can also open through the same private-file boundary.
+    with contextlib.ExitStack() as stack:
+        if capture_fd is None:
+            capture_fd, _size = stack.enter_context(_open_audio_capture(target_audio))
+        info = os.fstat(capture_fd)
         if info.st_size > MAX_AUDIO_BYTES:
             raise ValueError("audio file exceeds application byte limit")
-        with os.fdopen(fd, "rb") as handle:
-            fd = None
+        with os.fdopen(os.dup(capture_fd), "rb") as handle:
+            handle.seek(0)
             audio_bytes = handle.read(MAX_AUDIO_BYTES + 1)
         if len(audio_bytes) > MAX_AUDIO_BYTES:
             raise ValueError("audio file exceeds application byte limit")
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if dir_fd is not None:
-            os.close(dir_fd)
 
     if time.monotonic() >= overall_deadline:
         raise TimeoutError("transcription deadline exceeded")
@@ -2670,11 +2808,11 @@ def _transcribe_cloud(target_audio, model_choice):
             worker.join(WATCHDOG_GRACE_KILL_SECONDS)
 
 
-def _transcribe_audio(target_audio, model_choice):
-    if model_choice == LOCAL_MODEL_ID:
-        return _transcribe_local(target_audio)
-    if model_choice in SUPPORTED_MODEL_IDS:
-        return _transcribe_cloud(target_audio, model_choice)
+def _transcribe_audio(target_audio, model_choice, capture_fd=None):
+    if _local_model_parts(model_choice):
+        return _transcribe_local(target_audio, model_choice, capture_fd=capture_fd)
+    if model_choice == CLOUD_MODEL_ID:
+        return _transcribe_cloud(target_audio, model_choice, capture_fd=capture_fd)
     raise ValueError("unsupported model selection")
 
 
@@ -2742,8 +2880,8 @@ def _stop_recording(auto_submit=False, pids=None):
 
     recording_state = _load_runtime_state()
     recording_model = recording_state.get("model")
-    if recording_model not in SUPPORTED_MODEL_IDS:
-        recording_model = get_selected_model()
+    # A missing/invalid recording identity must never route captured audio
+    # to today's selection, which might be a cloud provider.
     log(f"Stopping audio recording (auto_submit={auto_submit})")
     stopped = [_terminate_recorder(pid, signal.SIGINT) for pid in pids]
     if not all(stopped):
@@ -2754,50 +2892,33 @@ def _stop_recording(auto_submit=False, pids=None):
     # seekable output. Resolve the descriptor-validated capture only after the
     # recorder exits, but before clearing state that contains its randomized
     # private path.
-    target_audio = _audio_target()
+    target_audio = _audio_target(recording_state)
     _clear_runtime_markers()
 
     model_choice = recording_model
     log(f"Recording finalized; transcribing with model {model_choice}")
     pill_ipc("setTranscribing", "Transcribing...")
     try:
-        # Validate audio via descriptor-relative checks and size ceiling
-        if target_audio is None:
-            pill_ipc("setStatus", "Audio too short")
-            log("Audio clip was too short or empty")
+        if isinstance(model_choice, str) and model_choice in RETIRED_CLOUD_MODELS:
+            pill_ipc("setStatus", "Recording model retired")
             return False
+        if not _valid_model_id(model_choice):
+            pill_ipc("setStatus", "Recording model unavailable")
+            return False
+        capture_stack = contextlib.ExitStack()
         try:
-            # Use descriptor-relative stat to avoid TOCTOU
-            parent = os.path.dirname(target_audio) or "."
-            base = os.path.basename(target_audio)
-            dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-            try:
-                fd = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
-                try:
-                    fi = os.fstat(fd)
-                    audio_size = fi.st_size
-                    if not stat.S_ISREG(fi.st_mode) or fi.st_uid != os.getuid() or fi.st_nlink != 1:
-                        raise OSError("audio not private")
-                finally:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-            finally:
-                try:
-                    os.close(dir_fd)
-                except OSError:
-                    pass
+            capture_fd, audio_size = capture_stack.enter_context(_open_audio_capture(target_audio))
         except OSError:
-            try:
-                audio_size = os.path.getsize(target_audio) if target_audio else 0
-            except OSError:
-                audio_size = 0
+            capture_stack.close()
+            pill_ipc("setStatus", "Audio unavailable")
+            return False
         if audio_size < 1000:
+            capture_stack.close()
             pill_ipc("setStatus", "Audio too short")
             log("Audio clip was too short or empty")
             return False
         if audio_size > MAX_AUDIO_BYTES:
+            capture_stack.close()
             pill_ipc("setStatus", "Audio too long")
             log("Audio clip exceeded the application byte limit")
             return False
@@ -2805,9 +2926,13 @@ def _stop_recording(auto_submit=False, pids=None):
         # Outer deadline for entire transcription+injection
         op_deadline = time.monotonic() + TRANSCRIBE_DEADLINE_SECONDS
         try:
-            text = _transcribe_audio(target_audio, model_choice)
+            with capture_stack:
+                text = _transcribe_audio(target_audio, model_choice, capture_fd=capture_fd)
             if time.monotonic() > op_deadline:
                 raise TimeoutError("operation deadline exceeded")
+        except LocalModelUnavailableError:
+            pill_ipc("setStatus", "Local model unavailable")
+            return False
         except MissingApiKeyError:
             log("Gemini API key not configured")
             pill_ipc("setStatus", "No API Key")
@@ -2893,7 +3018,11 @@ def _qml_gateway(action_args):
     action = action_args[0]
     if action in {"stop", "done", "transcribe", "submit", "send", "toggle", "toggle-submit"}:
         timeout = 125
-    elif action in {"status", "model", "get-model", "settings", "get-settings", "list-models"}:
+    elif action == "list-models":
+        timeout = 10
+    elif action in {"set-model", "start"}:
+        timeout = 12
+    elif action in {"status", "model", "get-model", "settings", "get-settings"}:
         timeout = 2
     elif action == "set-setting":
         timeout = 4
@@ -3022,7 +3151,7 @@ if __name__ == "__main__":
         print(json.dumps(result, separators=(",", ":")))
         success = result["ok"] is True
     elif action == "list-models":
-        print(json.dumps(SUPPORTED_MODELS, indent=2))
+        print(json.dumps(model_catalog(), separators=(",", ":")))
         success = True
     else:
         print(_usage(), file=sys.stderr)
