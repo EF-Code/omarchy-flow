@@ -142,6 +142,8 @@ RETIRED_CLOUD_MODELS = frozenset({
     "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.5-transcribe",
 })
 CLOUD_MODEL_ID = "gemini-transcribe-1"
+GEMINI_API_ORIGIN = "https://generativelanguage.googleapis.com"
+GEMINI_API_HOST = "generativelanguage.googleapis.com"
 UNAVAILABLE_MODEL_ID = "model-unavailable"
 SUPPORTED_MODELS = [
     {"id": LOCAL_MODEL_ID, "name": "Local Whisper (base.en)", "title": "Local Whisper", "shortName": "Whisper base.en", "desc": "base.en · Offline", "provider": "local"},
@@ -2636,33 +2638,92 @@ def _bounded_transcript(text):
     return text
 
 
+def _check_gemini_request_origin(request):
+    # The request hook runs before the HTTP transport, including on redirected
+    # requests. Never send credentials or audio outside the consented origin.
+    url = request.url
+    if (
+        url.scheme != "https" or url.host != GEMINI_API_HOST
+        or url.port not in (None, 443) or url.username or url.password
+    ):
+        raise ValueError("Gemini request destination not permitted")
+
+
+@contextlib.contextmanager
+def _google_cloud_client(api_key, timeout_ms):
+    """Use only the explicitly selected Gemini Developer API destination."""
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise MissingApiKeyError
+    # Both callers run in dedicated, killable worker processes. Isolate SDK
+    # configuration from desktop-wide endpoint, replay, proxy and TLS overrides;
+    # keep the caller's environment unchanged for direct/internal use.
+    blocked = {
+        "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+        "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE",
+        "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    }
+    saved = {
+        key: value for key, value in os.environ.items()
+        if key.upper() in blocked or key.upper().startswith("GOOGLE_GENAI_")
+        or key.lower().endswith("_proxy")
+    }
+    try:
+        for key in saved:
+            os.environ.pop(key, None)
+        from google import genai
+        from google.genai import types
+        import certifi
+        import ssl
+
+        # Explicit TLS trust rather than an environment-provided CA store.
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.load_verify_locations(cafile=certifi.where())
+        client = genai.Client(
+            vertexai=False,
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                base_url=GEMINI_API_ORIGIN,
+                timeout=timeout_ms,
+                retry_options=types.HttpRetryOptions(attempts=1),
+                client_args={
+                    "trust_env": False,
+                    "follow_redirects": False,
+                    "verify": tls,
+                    "event_hooks": {"request": [_check_gemini_request_origin]},
+                },
+                async_client_args={
+                    "trust_env": False, "follow_redirects": False, "verify": tls,
+                },
+            ),
+        )
+        try:
+            yield client
+        finally:
+            client.close()
+    finally:
+        os.environ.update(saved)
+
+
 def _cloud_transcription_operation(
     audio_bytes, model_choice, api_key, on_upload=None, on_cleanup_needed=None
 ):
     """Perform all SDK work inside the caller's cancellable process boundary."""
     if model_choice != CLOUD_MODEL_ID:
         raise ValueError("unsupported cloud model selection")
-    from google import genai
-    from google.genai import types
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=NETWORK_TIMEOUT_MS,
-            retry_options=types.HttpRetryOptions(attempts=1),
-        ),
-    )
-    # Recordings remain inline; no File API upload or automatic cloud fallback.
-    interaction = client.interactions.create(
-        model=model_choice,
-        input=[{
-            "type": "audio",
-            "data": base64.b64encode(audio_bytes).decode("ascii"),
-            "mime_type": "audio/wav",
-        }],
-        generation_config={"transcription_config": {"mode": {"type": "verbatim"}}},
-        store=False,
-    )
-    return _bounded_transcript(getattr(interaction, "output_text", ""))
+    with _google_cloud_client(api_key, NETWORK_TIMEOUT_MS) as client:
+        # Recordings remain inline; no File API upload or automatic cloud fallback.
+        interaction = client.interactions.create(
+            model=model_choice,
+            input=[{
+                "type": "audio",
+                "data": base64.b64encode(audio_bytes).decode("ascii"),
+                "mime_type": "audio/wav",
+            }],
+            generation_config={"transcription_config": {"mode": {"type": "verbatim"}}},
+            store=False,
+        )
+        return _bounded_transcript(getattr(interaction, "output_text", ""))
 
 
 def _cloud_transcription_worker(connection, audio_bytes, model_choice, api_key):
@@ -2701,16 +2762,13 @@ def _cloud_transcription_worker(connection, audio_bytes, model_choice, api_key):
 
 
 def _cloud_delete_worker(name, api_key):
-    from google import genai
-    from google.genai import types
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(
-            timeout=int(CLOUD_CLEANUP_RESERVE_SECONDS * 1000),
-            retry_options=types.HttpRetryOptions(attempts=1),
-        ),
-    )
-    client.files.delete(name=name)
+    try:
+        with _google_cloud_client(api_key, int(CLOUD_CLEANUP_RESERVE_SECONDS * 1000)) as client:
+            client.files.delete(name=name)
+    except BaseException:
+        # Preserve a failed child exit status without letting a cloud SDK
+        # exception (which can include response contents) reach stderr.
+        raise SystemExit(1) from None
 
 
 def _run_cloud_cleanup(context, name, api_key, deadline):

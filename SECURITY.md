@@ -49,6 +49,11 @@ If you discover a security vulnerability within Omarchy Flow, please do not open
   and UI recording starts supply the displayed model for a backend comparison
   before capture. The HUD reports the pinned recording model separately from
   the next recording's selection.
+- Cloud audio and credentials are sent only to the HTTPS Gemini Developer API
+  origin `generativelanguage.googleapis.com`. Both transcription and file cleanup
+  explicitly select that endpoint and Developer API mode, disable ambient SDK
+  routing/replay, proxy and TLS overrides and automatic redirects, and check
+  the origin at the HTTP request boundary before transport.
 - Transcription uses a hard 90 s end-to-end deadline across credential lookup,
   upload, generation, and cleanup in a killable worker (`60 s` per-request
   `NETWORK_TIMEOUT_MS`, retries disabled); failed upload cleanup is retried in a

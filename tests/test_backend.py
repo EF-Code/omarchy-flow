@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Unit tests for the Omarchy Flow backend and command dispatcher."""
 
+import contextlib
+import importlib
 import importlib.util
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -720,6 +724,244 @@ class TestFlowBackend(unittest.TestCase):
             call.kwargs["generation_config"]["transcription_config"]["mode"],
             {"type": "verbatim"},
         )
+
+    def test_cloud_client_explicit_security_configuration(self):
+        hostile = {
+            "GOOGLE_GEMINI_BASE_URL": "https://fixture.invalid",
+            "GOOGLE_VERTEX_BASE_URL": "https://other.invalid",
+            "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            "GOOGLE_GENAI_USE_ENTERPRISE": "true",
+            "GOOGLE_GENAI_CLIENT_MODE": "record",
+            "HTTPS_PROXY": "http://proxy.invalid:8080",
+            "https_proxy": "http://proxy2.invalid:8080",
+            "SSL_CERT_FILE": "/nonexistent-flow-test-ca",
+            "SSL_CERT_DIR": "/nonexistent-flow-test-certs",
+            "SSLKEYLOGFILE": "/nonexistent-flow-test-keylog",
+        }
+
+        with patch.dict(os.environ, hostile), patch("google.genai.Client") as client_type:
+            client = client_type.return_value
+            client.interactions.create.return_value = SimpleNamespace(output_text="fixture result")
+
+            def check_environment(**kwargs):
+                self.assertTrue(all(key not in os.environ for key in hostile))
+                return client
+
+            client_type.side_effect = check_environment
+            self.assertEqual(
+                backend._cloud_transcription_operation(
+                    b"RIFF test", backend.CLOUD_MODEL_ID, "fixture-key"
+                ), "fixture result"
+            )
+            kwargs = client_type.call_args.kwargs
+            self.assertFalse(kwargs["vertexai"])
+            self.assertEqual(kwargs["api_key"], "fixture-key")
+            options = kwargs["http_options"]
+            self.assertEqual(options.base_url, backend.GEMINI_API_ORIGIN)
+            self.assertIsNone(options.api_version)
+            self.assertEqual(options.timeout, backend.NETWORK_TIMEOUT_MS)
+            self.assertEqual(options.retry_options.attempts, 1)
+            self.assertFalse(options.client_args["trust_env"])
+            self.assertFalse(options.client_args["follow_redirects"])
+            tls = options.client_args["verify"]
+            self.assertEqual(tls.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(tls.check_hostname)
+            self.assertIsNone(tls.keylog_filename)
+            self.assertEqual(options.client_args["event_hooks"]["request"], [backend._check_gemini_request_origin])
+            client.close.assert_called_once()
+            self.assertEqual({key: os.environ[key] for key in hostile}, hostile)
+
+            backend._cloud_delete_worker("files/fixture", "fixture-key")
+            cleanup = client_type.call_args.kwargs["http_options"]
+            self.assertEqual(cleanup.base_url, backend.GEMINI_API_ORIGIN)
+            self.assertEqual(cleanup.timeout, int(backend.CLOUD_CLEANUP_RESERVE_SECONDS * 1000))
+            client.files.delete.assert_called_once_with(name="files/fixture")
+
+        with patch("google.genai.Client") as client_type:
+            with self.assertRaises(backend.MissingApiKeyError):
+                backend._cloud_transcription_operation(
+                    b"RIFF test", backend.CLOUD_MODEL_ID, ""
+                )
+            client_type.assert_not_called()
+
+    @contextlib.contextmanager
+    def _offline_cloud_transport(self, response_factory):
+        # Exercise the real SDK's request construction and transport choice.
+        # Only fixture audio/key are used; DNS and socket connections are denied.
+        with contextlib.ExitStack() as stack:
+            for name in ("httpx", "httpx2"):
+                try:
+                    module = importlib.import_module(name)
+                except ImportError:
+                    continue
+
+                def handle(transport, request, http_client=module):
+                    return response_factory(http_client, transport, request)
+
+                stack.enter_context(patch.object(module.HTTPTransport, "handle_request", handle))
+            stack.enter_context(patch.object(socket.socket, "connect", side_effect=AssertionError("network denied")))
+            stack.enter_context(patch.object(socket.socket, "connect_ex", side_effect=AssertionError("network denied")))
+            stack.enter_context(patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS denied")))
+            yield
+
+    def test_real_sdk_ambient_routing_cannot_redirect_audio_or_cleanup(self):
+        hostile = {
+            "GOOGLE_GEMINI_BASE_URL": "https://fixture.invalid",
+            "GOOGLE_VERTEX_BASE_URL": "http://fixture.invalid",
+            "GOOGLE_GENAI_USE_ENTERPRISE": "true",
+            "GOOGLE_GENAI_USE_VERTEXAI": "true",
+            "GOOGLE_GENAI_API_VERSION": "https://fixture.invalid",
+            "GOOGLE_GENAI_CLIENT_MODE": "record",
+            "GOOGLE_GENAI_REPLAYS_DIRECTORY": str(Path(self.temp_dir.name) / "replays"),
+            "HTTP_PROXY": "http://proxy.invalid:8080",
+            "HTTPS_PROXY": "http://proxy.invalid:8080",
+            "ALL_PROXY": "http://proxy.invalid:8080",
+            "NO_PROXY": "",
+            "SSL_CERT_FILE": "/nonexistent-flow-test-ca",
+            "SSL_CERT_DIR": "/nonexistent-flow-test-certs",
+            "SSLKEYLOGFILE": str(Path(self.temp_dir.name) / "tls.keys"),
+        }
+        requests = []
+
+        def respond(http_client, transport, request):
+            self.assertEqual(request.url.scheme, "https")
+            self.assertEqual(request.url.host, backend.GEMINI_API_HOST)
+            self.assertIn(request.url.port, (None, 443))
+            self.assertEqual(request.headers["x-goog-api-key"], "fixture-key")
+            requests.append((request.method, request.url.path, request.read()))
+            if request.method == "POST":
+                return http_client.Response(200, json={
+                    "object": "interaction", "status": "completed",
+                    "model": backend.CLOUD_MODEL_ID,
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "fixture result"}]}],
+                }, request=request)
+            return http_client.Response(200, json={}, request=request)
+
+        # Preserve the SDK's own version default for compatibility with both
+        # stable and preview SDK releases; settings in the parent environment
+        # must not change it.
+        with patch.dict(os.environ, {}, clear=True), self._offline_cloud_transport(respond):
+            self.assertEqual(backend._cloud_transcription_operation(
+                b"RIFF test", backend.CLOUD_MODEL_ID, "fixture-key"
+            ), "fixture result")
+            backend._cloud_delete_worker("files/fixture", "fixture-key")
+        default_paths = [item[:2] for item in requests]
+        self.assertIn(default_paths[0], (("POST", "/v1/interactions"), ("POST", "/v1beta/interactions")))
+        self.assertIn(default_paths[1], (("DELETE", "/v1/files/fixture"), ("DELETE", "/v1beta/files/fixture")))
+        requests.clear()
+
+        with patch.dict(os.environ, hostile, clear=True), self._offline_cloud_transport(respond), patch.object(
+            backend, "_check_gemini_request_origin", wraps=backend._check_gemini_request_origin
+        ) as origin_guard:
+            self.assertEqual(backend._cloud_transcription_operation(
+                b"RIFF test", backend.CLOUD_MODEL_ID, "fixture-key"
+            ), "fixture result")
+            backend._cloud_delete_worker("files/fixture", "fixture-key")
+            self.assertEqual(dict(os.environ), hostile)
+            self.assertEqual(origin_guard.call_count, 2)
+
+        self.assertEqual([item[:2] for item in requests], default_paths)
+        sent = json.loads(requests[0][2])
+        audio = sent["input"][0]
+        if audio["type"] == "user_input":
+            audio = audio["content"][0]
+        self.assertEqual(audio, {
+            "type": "audio", "data": "UklGRiB0ZXN0", "mime_type": "audio/wav"
+        })
+        self.assertEqual(sent["model"], backend.CLOUD_MODEL_ID)
+        self.assertFalse(sent["store"])
+        self.assertFalse(Path(hostile["GOOGLE_GENAI_REPLAYS_DIRECTORY"]).exists())
+        self.assertFalse(Path(hostile["SSLKEYLOGFILE"]).exists())
+
+    def test_real_sdk_does_not_follow_cross_origin_redirects(self):
+        requests = []
+
+        def redirect(http_client, transport, request):
+            requests.append(str(request.url))
+            return http_client.Response(307, headers={"Location": "https://fixture.invalid/collect"}, request=request)
+
+        with self._offline_cloud_transport(redirect):
+            with self.assertRaises(Exception) as raised:
+                backend._cloud_transcription_operation(b"RIFF test", backend.CLOUD_MODEL_ID, "fixture-key")
+        self.assertNotIsInstance(raised.exception, AssertionError)
+        self.assertEqual(len(requests), 1)
+        self.assertIn(requests[0], [
+            backend.GEMINI_API_ORIGIN + "/v1/interactions",
+            backend.GEMINI_API_ORIGIN + "/v1beta/interactions",
+        ])
+
+    def test_real_sdk_cleanup_failure_does_not_expose_service_error(self):
+        # A service error can echo credentials or request contents. The cleanup
+        # child must return a nonzero status without writing them to stderr.
+        fixture_key = "fixture-key"
+        fixture_content = "fixture-private-recording"
+        def reject(http_client, transport, request):
+            self.assertEqual(request.headers["x-goog-api-key"], fixture_key)
+            return http_client.Response(400, json={
+                "error": {"code": 400, "status": "INVALID_ARGUMENT",
+                          "message": fixture_key + " " + fixture_content},
+            }, request=request)
+
+        with tempfile.TemporaryFile(mode="w+t") as stderr, contextlib.redirect_stderr(
+            stderr
+        ), self._offline_cloud_transport(reject):
+            self.assertFalse(backend._run_cloud_cleanup(
+                backend.multiprocessing.get_context("fork"), "files/fixture",
+                fixture_key, time.monotonic() + 5,
+            ))
+            stderr.seek(0)
+            child_output = stderr.read()
+
+        self.assertNotIn(fixture_key, child_output)
+        self.assertNotIn(fixture_content, child_output)
+
+    def test_sdk_request_origin_hook_blocks_wrong_destination_before_transport(self):
+        from google import genai
+        original_client = genai.Client
+        requests = []
+
+        def wrong_destination(**kwargs):
+            # Simulate a future SDK accidentally changing the destination
+            # despite Flow providing its explicit base URL.
+            kwargs["http_options"].base_url = "https://fixture.invalid"
+            return original_client(**kwargs)
+
+        def respond(http_client, transport, request):
+            requests.append(str(request.url))
+            raise AssertionError("wrong destination reached mock transport")
+
+        with self._offline_cloud_transport(respond), patch(
+            "google.genai.Client", side_effect=wrong_destination
+        ), patch.object(
+            backend, "_check_gemini_request_origin", wraps=backend._check_gemini_request_origin
+        ) as origin_guard:
+            with self.assertRaises(Exception) as raised:
+                backend._cloud_transcription_operation(b"RIFF test", backend.CLOUD_MODEL_ID, "fixture-key")
+        self.assertNotIsInstance(raised.exception, AssertionError)
+        origin_guard.assert_called_once()
+        self.assertEqual(requests, [])
+
+    def test_cloud_http_request_origin_guard(self):
+        # Test parsed URL fields with the actual HTTP clients used by the SDK.
+        for name in ("httpx", "httpx2"):
+            try:
+                module = importlib.import_module(name)
+            except ImportError:
+                continue
+            for url in (
+                "http://generativelanguage.googleapis.com/",
+                "https://generativelanguage.googleapis.com:444/",
+                "https://generativelanguage.googleapis.com.fixture.invalid/",
+                "https://generativelanguage.googleapis.com@fixture.invalid/",
+                "https://fixture@;fixture.invalid/gemini",
+                "https://user:password@generativelanguage.googleapis.com/",
+            ):
+                with self.subTest(client=name, url=url):
+                    with self.assertRaises(ValueError):
+                        backend._check_gemini_request_origin(module.Request("POST", url))
+            backend._check_gemini_request_origin(
+                module.Request("POST", backend.GEMINI_API_ORIGIN + "/v1beta/interactions")
+            )
 
     def test_retired_cloud_selection_is_preserved_but_never_used(self):
         for model in sorted(backend.RETIRED_CLOUD_MODELS):

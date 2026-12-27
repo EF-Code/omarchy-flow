@@ -57,7 +57,10 @@ missing selected model is explicit and prevents recording; Flow never
 silently substitutes a different model or provider.
 
 Cloud selections send microphone audio to Google only when explicitly chosen.
-Gemini Transcribe 1 requests verbatim transcription. Availability, quotas, and
+Cloud requests use the Gemini Developer API at
+`https://generativelanguage.googleapis.com`; Flow ignores ambient SDK endpoint,
+proxy, and TLS overrides and does not follow HTTP redirects. Custom gateways
+and proxy-only networks are not supported. Gemini Transcribe 1 requests verbatim transcription. Availability, quotas, and
 billing depend on the API project and model; see Google's
 [pricing](https://ai.google.dev/gemini-api/docs/pricing) and
 [model catalog](https://aistudio.google.com/docs/models). Flow does not enforce
